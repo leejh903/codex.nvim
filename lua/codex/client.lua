@@ -1,6 +1,6 @@
 ---@brief Client-side protocol logic: workspaceRoot matching for discovery,
 ---and assembling the ide-context response from context.lua's snapshot.
-local context = require("codex-ide.context")
+local context = require("codex.context")
 
 local M = {}
 

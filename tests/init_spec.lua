@@ -1,26 +1,26 @@
-local codex_ide = require("codex-ide")
+local codex = require("codex")
 
 local function tmp_sock_path()
-  return "/tmp/codex-ide-init-test-" .. tostring(math.random(1, 1e9)) .. ".sock"
+  return "/tmp/codex-init-test-" .. tostring(math.random(1, 1e9)) .. ".sock"
 end
 
-describe("codex-ide.init", function()
+describe("codex.init", function()
   after_each(function()
-    codex_ide.stop()
+    codex.stop()
   end)
 
   it("start() becomes router on a fresh socket path and answers a raw ide-context request", function()
     local sock_path = tmp_sock_path()
-    codex_ide.setup({ socket_paths = { sock_path } })
-    codex_ide.start()
+    codex.setup({ socket_paths = { sock_path } })
+    codex.start()
 
-    local status = codex_ide.status()
+    local status = codex.status()
     assert.are.equal(1, #status)
     assert.are.equal(sock_path, status[1].path)
     assert.are.equal("router", status[1].role)
 
     -- Simulate Codex dialing in as a one-shot external caller.
-    local socket = require("codex-ide.socket")
+    local socket = require("codex.socket")
     local received = nil
     local ext = socket.connect(sock_path, function(message)
       received = message
@@ -48,11 +48,11 @@ describe("codex-ide.init", function()
 
   it("stop() closes all handles and clears status", function()
     local sock_path = tmp_sock_path()
-    codex_ide.setup({ socket_paths = { sock_path } })
-    codex_ide.start()
-    codex_ide.stop()
+    codex.setup({ socket_paths = { sock_path } })
+    codex.start()
+    codex.stop()
 
-    assert.are.equal(0, #codex_ide.status())
+    assert.are.equal(0, #codex.status())
   end)
 
   it("registers a second real socket-connected client and routes to it via discovery, alongside the loopback", function()
@@ -80,7 +80,7 @@ describe("codex-ide.init", function()
     -- request look fully resolved, and deleted it -- crashing on the next
     -- loop iteration and never delivering the broadcast to the real target.
     --
-    -- This test's own workspaceRoot ("/tmp/codex-ide-second-client-workspace")
+    -- This test's own workspaceRoot ("/tmp/codex-second-client-workspace")
     -- deliberately doesn't match this process's own cwd (the plugin repo),
     -- so only the second, scripted client can legitimately answer
     -- canHandle=true -- if the loopback were asked first and its
@@ -89,14 +89,14 @@ describe("codex-ide.init", function()
     -- back as `no-client-found` or the router would error, not succeed
     -- with the second client's own state.
     local sock_path = tmp_sock_path()
-    codex_ide.setup({ socket_paths = { sock_path } })
-    codex_ide.start()
+    codex.setup({ socket_paths = { sock_path } })
+    codex.start()
 
-    local status = codex_ide.status()
+    local status = codex.status()
     assert.are.equal("router", status[1].role)
 
-    local socket = require("codex-ide.socket")
-    local second_client_workspace_root = "/tmp/codex-ide-second-client-workspace"
+    local socket = require("codex.socket")
+    local second_client_workspace_root = "/tmp/codex-second-client-workspace"
 
     -- A second, genuinely separate socket connection to the same path the
     -- router is listening on -- this is what exercises socket.lua's real
@@ -167,16 +167,16 @@ describe("codex-ide.init", function()
     local sock_path = tmp_sock_path()
 
     -- Occupy the path first, playing the role of another Neovim instance's
-    -- router, so codex_ide.start() is forced onto the client branch.
-    local socket = require("codex-ide.socket")
+    -- router, so codex.start() is forced onto the client branch.
+    local socket = require("codex.socket")
     local received_by_fake_router = nil
     local fake_router = socket.listen(sock_path, function(conn_id, message)
       received_by_fake_router = message
     end)
     assert.is_not_nil(fake_router)
 
-    codex_ide.setup({ socket_paths = { sock_path } })
-    codex_ide.start()
+    codex.setup({ socket_paths = { sock_path } })
+    codex.start()
 
     vim.wait(1000, function()
       return received_by_fake_router ~= nil
@@ -187,10 +187,50 @@ describe("codex-ide.init", function()
     assert.are.equal("initialize", received_by_fake_router.method)
     assert.are.equal("neovim", received_by_fake_router.params.clientType)
 
-    local status = codex_ide.status()
+    local status = codex.status()
     assert.are.equal(1, #status)
     assert.are.equal("client", status[1].role)
 
     socket.close(fake_router)
+  end)
+
+  it("records the last file it actually reported in an ide-context response", function()
+    local sock_path = tmp_sock_path()
+    codex.setup({ socket_paths = { sock_path } })
+    codex.start()
+
+    -- Before any ide-context request has been answered, no file is recorded.
+    local status_before = codex.status()
+    assert.is_nil(status_before[1].last_shared_file)
+
+    -- Use vim.fn.resolve so this matches macOS's /tmp -> /private/tmp
+    -- symlink the same way the plugin's own nvim_buf_get_name does.
+    local expected_path = vim.fn.resolve("/tmp") .. "/codex-last-shared-test.lua"
+    local bufnr = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_name(bufnr, expected_path)
+    vim.api.nvim_set_current_buf(bufnr)
+
+    local socket = require("codex.socket")
+    local received = nil
+    local ext = socket.connect(sock_path, function(message)
+      received = message
+    end)
+    vim.wait(500, function() return true end, 50)
+
+    socket.send(ext, nil, {
+      type = "request",
+      requestId = "last-shared-1",
+      method = "ide-context",
+      params = { workspaceRoot = vim.loop.cwd() },
+    })
+    vim.wait(1000, function() return received ~= nil end, 20)
+    assert.is_not_nil(received)
+    assert.are.equal("success", received.resultType)
+
+    local status_after = codex.status()
+    assert.are.equal(expected_path, status_after[1].last_shared_file)
+
+    socket.close(ext)
+    vim.api.nvim_buf_delete(bufnr, { force = true })
   end)
 end)

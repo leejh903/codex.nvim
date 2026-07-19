@@ -15,7 +15,7 @@ local M = {}
 ---exactly once with the settled role and handle
 function M.acquire(path, callbacks, deps, on_result)
   deps = deps or {}
-  local socket = deps.socket or require("codex-ide.socket")
+  local socket = deps.socket or require("codex.socket")
   local delete_file = deps.delete_file or function(p)
     vim.fn.delete(p)
   end
@@ -76,7 +76,7 @@ function M.acquire(path, callbacks, deps, on_result)
     delete_file(path)
     local retry_handle, retry_err = socket.listen(path, callbacks.on_message, callbacks.on_connect, callbacks.on_disconnect)
     if not retry_handle then
-      error("codex-ide.role: failed to become router after clearing stale socket at " .. path .. ": " .. tostring(retry_err))
+      error("codex.role: failed to become router after clearing stale socket at " .. path .. ": " .. tostring(retry_err))
     end
     on_result("router", retry_handle)
   end

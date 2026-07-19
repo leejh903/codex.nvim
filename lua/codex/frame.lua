@@ -23,7 +23,7 @@ end
 function M.encode(message)
   local json = vim.json.encode(message)
   if #json > MAX_FRAME_BYTES then
-    error("codex-ide.frame: payload exceeds max frame size (" .. #json .. " bytes)")
+    error("codex.frame: payload exceeds max frame size (" .. #json .. " bytes)")
   end
   return encode_u32le(#json) .. json
 end
@@ -44,10 +44,10 @@ function M.feed(buffer, chunk)
 
     local len = decode_u32le(data, 1)
     if len == 0 then
-      error("codex-ide.frame: zero-length frame")
+      error("codex.frame: zero-length frame")
     end
     if len > MAX_FRAME_BYTES then
-      error("codex-ide.frame: frame exceeds max size (" .. len .. " bytes)")
+      error("codex.frame: frame exceeds max size (" .. len .. " bytes)")
     end
 
     if #data < 4 + len then

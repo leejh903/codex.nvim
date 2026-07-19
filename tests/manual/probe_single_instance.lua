@@ -8,7 +8,7 @@
 -- plugin name, so it works the same regardless of which codex.nvim fork
 -- provides the `:Codex` command.
 
-local OUT = os.getenv("PROBE_OUT") or "/tmp/codex_ide_probe_single.txt"
+local OUT = os.getenv("PROBE_OUT") or "/tmp/codex_probe_single.txt"
 local log_lines = {}
 local function log(s)
   table.insert(log_lines, s)
@@ -20,9 +20,9 @@ local function buf_text(buf)
 end
 
 vim.opt.runtimepath:append(vim.fn.getcwd())
-require("codex-ide").setup()
-require("codex-ide").start()
-log("codex-ide started, status=" .. vim.inspect(require("codex-ide").status()))
+require("codex").setup()
+require("codex").start()
+log("codex started, status=" .. vim.inspect(require("codex").status()))
 
 vim.cmd("Codex")
 
@@ -94,7 +94,7 @@ end
 local success = not final_text:find("could not be enabled")
 log("RESULT: " .. (success and "SUCCESS -- IDE context accepted" or "FAILURE -- still rejected"))
 
-for _, path in ipairs(require("codex-ide").state.socket_paths) do
+for _, path in ipairs(require("codex").state.socket_paths) do
   log("socket path checked: " .. path .. " exists=" .. tostring(vim.loop.fs_stat(path) ~= nil))
 end
 

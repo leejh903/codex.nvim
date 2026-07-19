@@ -1,8 +1,8 @@
 ---@brief Plugin entry point: wires role.lua, router.lua, and client.lua
 ---together over real sockets on the two known Codex IDE IPC paths.
-local role = require("codex-ide.role")
-local router_module = require("codex-ide.router")
-local client = require("codex-ide.client")
+local role = require("codex.role")
+local router_module = require("codex.router")
+local client = require("codex.client")
 
 local M = {}
 
@@ -31,11 +31,11 @@ function M.setup(opts)
     M.state.socket_paths = opts.socket_paths
   end
 
-  vim.api.nvim_create_user_command("CodexIdeStart", M.start, { desc = "Start the Codex IDE IPC provider" })
-  vim.api.nvim_create_user_command("CodexIdeStop", M.stop, { desc = "Stop the Codex IDE IPC provider" })
-  vim.api.nvim_create_user_command("CodexIdeStatus", function()
+  vim.api.nvim_create_user_command("CodexIpcStart", M.start, { desc = "Start the Codex IDE IPC provider" })
+  vim.api.nvim_create_user_command("CodexIpcStop", M.stop, { desc = "Stop the Codex IDE IPC provider" })
+  vim.api.nvim_create_user_command("CodexIpcStatus", function()
     for _, entry in ipairs(M.status()) do
-      vim.notify(string.format("[codex-ide] %s: %s (%d client(s))", entry.path, entry.role, entry.connected_clients))
+      vim.notify(string.format("[codex] %s: %s (%d client(s))", entry.path, entry.role, entry.connected_clients))
     end
   end, { desc = "Show Codex IDE IPC provider status" })
 end
@@ -85,7 +85,15 @@ local function start_session(path)
     if message.type == "client-discovery-request" then
       respond(client.handle_discovery_request(message, workspace_ctx()))
     elseif message.type == "request" and message.method == "ide-context" then
-      respond(client.handle_ide_context_request(message, uv.cwd()))
+      local response = client.handle_ide_context_request(message, uv.cwd())
+      -- Record which file we actually reported, for the statusline component.
+      -- activeFile is `vim.NIL` (userdata), not a table, when there was no
+      -- named current buffer -- only record a real fsPath.
+      local active_file = response.result and response.result.ideContext and response.result.ideContext.activeFile
+      if type(active_file) == "table" and active_file.fsPath then
+        session.last_shared_file = active_file.fsPath
+      end
+      respond(response)
     end
     -- Anything else (e.g. the router's "response" to our own initialize
     -- request) needs no reply and no other handling -- we never use the
@@ -103,7 +111,7 @@ local function start_session(path)
         local router_conn_id = router_conn_id_by_socket_conn_id[conn_id]
         if router_conn_id then
           router_instance:handle_message(router_conn_id, message, function(reply)
-            require("codex-ide.socket").send(session.handle, conn_id, reply)
+            require("codex.socket").send(session.handle, conn_id, reply)
           end)
         end
         -- No router_conn_id means on_connect hasn't registered this
@@ -113,7 +121,7 @@ local function start_session(path)
         -- have already run by the time any real message arrives.
       elseif session.role == "client" then
         handle_message_as_client(message, function(reply)
-          require("codex-ide.socket").send(session.handle, nil, reply)
+          require("codex.socket").send(session.handle, nil, reply)
         end)
       end
       -- If session.role is still nil here, the role hasn't settled yet.
@@ -149,7 +157,7 @@ local function start_session(path)
     on_connect = function(conn_id)
       if session.role == "router" then
         local router_conn_id = router_instance:register(function(message)
-          require("codex-ide.socket").send(session.handle, conn_id, message)
+          require("codex.socket").send(session.handle, conn_id, message)
         end)
         router_conn_id_by_socket_conn_id[conn_id] = router_conn_id
       end
@@ -192,7 +200,7 @@ local function start_session(path)
       -- so it registers us and includes us in future discovery broadcasts.
       -- We never use the router's response (the assigned clientId), so no
       -- requestId bookkeeping is needed beyond a unique-enough string.
-      require("codex-ide.socket").send(handle, nil, {
+      require("codex.socket").send(handle, nil, {
         type = "request",
         requestId = "init-" .. path,
         method = "initialize",
@@ -211,13 +219,13 @@ end
 function M.stop()
   for path, session in pairs(M.state.sessions) do
     if session.handle then
-      require("codex-ide.socket").close(session.handle)
+      require("codex.socket").close(session.handle)
     end
     M.state.sessions[path] = nil
   end
 end
 
----@return table[] one entry per active session: { path, role, connected_clients }
+---@return table[] one entry per active session: { path, role, connected_clients, last_shared_file? }
 function M.status()
   local result = {}
   for path, session in pairs(M.state.sessions) do
@@ -227,7 +235,12 @@ function M.status()
         count = count + 1
       end
     end
-    table.insert(result, { path = path, role = session.role, connected_clients = count })
+    table.insert(result, {
+      path = path,
+      role = session.role,
+      connected_clients = count,
+      last_shared_file = session.last_shared_file,
+    })
   end
   return result
 end

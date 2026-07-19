@@ -1,7 +1,7 @@
 -- tests/client_spec.lua
-local client = require("codex-ide.client")
+local client = require("codex.client")
 
-describe("codex-ide.client", function()
+describe("codex.client", function()
   describe("matches_workspace_root", function()
     it("matches when workspace_root equals cwd", function()
       assert.is_true(client.matches_workspace_root("/home/me/project", { cwd = "/home/me/project" }))

@@ -1,7 +1,7 @@
 -- tests/context_spec.lua
-local context = require("codex-ide.context")
+local context = require("codex.context")
 
-describe("codex-ide.context", function()
+describe("codex.context", function()
   local bufnr
 
   before_each(function()
@@ -68,7 +68,7 @@ describe("codex-ide.context", function()
 
   describe("open_tabs", function()
     it("lists only loaded, listed buffers with a real file path", function()
-      vim.api.nvim_buf_set_name(bufnr, "/private/tmp/codex-ide-test-buf.lua")
+      vim.api.nvim_buf_set_name(bufnr, "/private/tmp/codex-test-buf.lua")
       vim.bo[bufnr].buflisted = true
 
       local scratch = vim.api.nvim_create_buf(false, true) -- unnamed, should be excluded
@@ -77,10 +77,10 @@ describe("codex-ide.context", function()
       local tabs = context.open_tabs("/private/tmp")
       local found = false
       for _, tab in ipairs(tabs) do
-        if tab.fsPath == "/private/tmp/codex-ide-test-buf.lua" then
+        if tab.fsPath == "/private/tmp/codex-test-buf.lua" then
           found = true
-          assert.are.equal("codex-ide-test-buf.lua", tab.label)
-          assert.are.equal("codex-ide-test-buf.lua", tab.path)
+          assert.are.equal("codex-test-buf.lua", tab.label)
+          assert.are.equal("codex-test-buf.lua", tab.path)
         end
       end
       assert.is_true(found)
@@ -97,13 +97,13 @@ describe("codex-ide.context", function()
     end)
 
     it("reports activeFile with cursor position when there is no visual selection", function()
-      vim.api.nvim_buf_set_name(bufnr, "/private/tmp/codex-ide-snapshot-test.lua")
+      vim.api.nvim_buf_set_name(bufnr, "/private/tmp/codex-snapshot-test.lua")
       vim.api.nvim_set_current_buf(bufnr)
       vim.api.nvim_win_set_cursor(0, { 2, 3 }) -- line 2 (1-indexed), col 3 (0-indexed)
 
       local snap = context.snapshot("/private/tmp")
-      assert.are.equal("codex-ide-snapshot-test.lua", snap.activeFile.label)
-      assert.are.equal("/private/tmp/codex-ide-snapshot-test.lua", snap.activeFile.fsPath)
+      assert.are.equal("codex-snapshot-test.lua", snap.activeFile.label)
+      assert.are.equal("/private/tmp/codex-snapshot-test.lua", snap.activeFile.fsPath)
       assert.are.same({ line = 1, character = 3 }, snap.activeFile.selection.start)
       assert.are.same({ line = 1, character = 3 }, snap.activeFile.selection["end"])
       assert.are.equal("", snap.activeFile.activeSelectionContent)

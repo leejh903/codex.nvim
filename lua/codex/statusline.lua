@@ -1,11 +1,11 @@
 ---@brief lualine component summarizing this Neovim instance's role
 ---(router/client) and connected-client count for each active Codex IDE IPC
 ---socket session. Purely a formatter: callers pass status data in rather
----than this module reaching into codex-ide.init itself, so it stays
+---than this module reaching into codex.init itself, so it stays
 ---trivially testable.
 local M = {}
 
----@param status_entries table[] shape matches codex-ide.init's M.status()
+---@param status_entries table[] shape matches codex.init's M.status()
 ---@return string
 function M.component(status_entries)
   if #status_entries == 0 then
@@ -13,17 +13,28 @@ function M.component(status_entries)
   end
 
   local parts = {}
+  local last_shared_file = nil
   for _, entry in ipairs(status_entries) do
     if entry.role == "router" then
-      table.insert(parts, string.format("codex-ide:router(%d)", entry.connected_clients))
+      table.insert(parts, string.format("codex:router(%d)", entry.connected_clients))
     else
-      table.insert(parts, "codex-ide:client")
+      table.insert(parts, "codex:client")
+    end
+    -- All sessions on one Neovim instance report the same live buffer state,
+    -- so any entry's last_shared_file is representative -- take the first one seen.
+    if not last_shared_file and entry.last_shared_file then
+      last_shared_file = entry.last_shared_file
     end
   end
+
+  if last_shared_file then
+    table.insert(parts, vim.fn.fnamemodify(last_shared_file, ":t"))
+  end
+
   return table.concat(parts, " ")
 end
 
----@param status_fn fun(): table[] typically codex-ide's M.status
+---@param status_fn fun(): table[] typically codex's M.status
 ---@return table lualine component spec: { function, cond = function }
 function M.lualine_spec(status_fn)
   return {

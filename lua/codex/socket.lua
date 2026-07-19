@@ -1,9 +1,9 @@
 ---@brief Thin wrapper over vim.uv Unix domain sockets, framing every
----message through codex-ide.frame. One module handles both the "server"
+---message through codex.frame. One module handles both the "server"
 ---(listening) and "client" (connecting) roles since both just read/write
 ---framed JSON once a pipe is open.
 local uv = vim.uv or vim.loop
-local frame = require("codex-ide.frame")
+local frame = require("codex.frame")
 
 local M = {}
 
@@ -50,7 +50,7 @@ end
 ---`~/.codex/ipc/` nor `$TMPDIR/codex-ipc/` pre-existing, `uv.new_pipe():bind()`
 ---fails with EACCES (libuv's mapping for a missing parent directory on
 ---macOS), role.lua's stale-socket-cleanup retry hits the same failure, and
----codex-ide.nvim silently never binds either path -- so the real `codex`
+---codex.nvim silently never binds either path -- so the real `codex`
 ---client has nothing to connect to and reports its generic
 ---"IDE context could not be enabled" error.
 ---@param path string

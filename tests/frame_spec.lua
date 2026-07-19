@@ -1,7 +1,7 @@
 -- tests/frame_spec.lua
-local frame = require("codex-ide.frame")
+local frame = require("codex.frame")
 
-describe("codex-ide.frame", function()
+describe("codex.frame", function()
   describe("encode", function()
     it("prefixes the JSON payload with a 4-byte little-endian length", function()
       local encoded = frame.encode({ hello = "world" })

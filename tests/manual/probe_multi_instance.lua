@@ -4,7 +4,7 @@
 -- instance (launch each from a different directory).
 
 local LABEL = os.getenv("CODEX_IDE_TEST_LABEL") or "A"
-local OUT = os.getenv("PROBE_OUT") or ("/tmp/codex_ide_probe_multi_" .. LABEL .. ".txt")
+local OUT = os.getenv("PROBE_OUT") or ("/tmp/codex_probe_multi_" .. LABEL .. ".txt")
 local log_lines = {}
 local function log(s)
   table.insert(log_lines, s)
@@ -12,12 +12,12 @@ local function log(s)
 end
 
 vim.opt.runtimepath:append(os.getenv("CODEX_IDE_REPO") or vim.fn.getcwd())
-require("codex-ide").setup()
-require("codex-ide").start()
+require("codex").setup()
+require("codex").start()
 
 vim.wait(500, function() return false end, 50)
 
-local status = require("codex-ide").status()
+local status = require("codex").status()
 log(LABEL .. " cwd=" .. vim.loop.cwd())
 log(LABEL .. " status=" .. vim.inspect(status))
 

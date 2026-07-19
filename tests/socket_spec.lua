@@ -1,11 +1,11 @@
 -- tests/socket_spec.lua
-local socket = require("codex-ide.socket")
+local socket = require("codex.socket")
 
 local function tmp_sock_path()
-  return "/tmp/codex-ide-test-" .. tostring(math.random(1, 1e9)) .. ".sock"
+  return "/tmp/codex-test-" .. tostring(math.random(1, 1e9)) .. ".sock"
 end
 
-describe("codex-ide.socket", function()
+describe("codex.socket", function()
   it("lets a client connect to a listening server and exchange one message each way", function()
     local sock_path = tmp_sock_path()
     local server_received, client_received = nil, nil
@@ -214,7 +214,7 @@ describe("codex-ide.socket", function()
     -- time) for actual uniqueness, and remove the directory tree
     -- afterwards so reruns never depend on luck either way.
     local unique = tostring(math.random(1, 1e9)) .. "-" .. tostring(vim.loop.hrtime())
-    local parent_dir = "/tmp/codex-ide-test-" .. unique .. "/nested/sub"
+    local parent_dir = "/tmp/codex-test-" .. unique .. "/nested/sub"
     local sock_path = parent_dir .. "/test.sock"
 
     assert.are.equal(0, vim.fn.isdirectory(parent_dir), "precondition: parent dir must not exist yet")
@@ -241,7 +241,7 @@ describe("codex-ide.socket", function()
       socket.close(server2)
     end)
 
-    vim.fn.delete("/tmp/codex-ide-test-" .. unique, "rf")
+    vim.fn.delete("/tmp/codex-test-" .. unique, "rf")
 
     if not ok then
       error(err_msg, 0)

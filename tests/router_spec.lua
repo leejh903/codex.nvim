@@ -1,4 +1,4 @@
-local router_module = require("codex-ide.router")
+local router_module = require("codex.router")
 
 local function capture()
   local sent = {}
@@ -8,7 +8,7 @@ local function capture()
   return fn, sent
 end
 
-describe("codex-ide.router", function()
+describe("codex.router", function()
   it("assigns a clientId on initialize", function()
     local router = router_module.new()
     local send, sent = capture()

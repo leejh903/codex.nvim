@@ -1,5 +1,5 @@
 -- tests/role_spec.lua
-local role = require("codex-ide.role")
+local role = require("codex.role")
 
 local function make_fake_socket(script)
   -- `script` is a list describing what listen/connect should do, consumed in order.
@@ -40,7 +40,7 @@ local function make_fake_socket(script)
   return fake, calls
 end
 
-describe("codex-ide.role", function()
+describe("codex.role", function()
   it("becomes the router when bind succeeds", function()
     local script = { { action = "listen_ok" } }
     local fake_socket, calls = make_fake_socket(script)
