@@ -40,6 +40,42 @@ end
 
 function Router:unregister(conn_id)
   self.clients[conn_id] = nil
+
+  -- Resolve any in-flight pending request that can no longer complete
+  -- because the disconnecting client was the one we were waiting on —
+  -- either still in the discovery-broadcast phase, or already the sole
+  -- target the real request was forwarded to. Snapshot the keys first
+  -- since we mutate self.pending while iterating.
+  local keys = {}
+  for key in pairs(self.pending) do
+    table.insert(keys, key)
+  end
+
+  for _, key in ipairs(keys) do
+    local pending = self.pending[key]
+    if pending then
+      local should_resolve = false
+
+      if pending.forwarded_to == conn_id then
+        should_resolve = true
+      elseif pending.awaiting and pending.awaiting[conn_id] then
+        pending.awaiting[conn_id] = nil
+        if next(pending.awaiting) == nil then
+          should_resolve = true
+        end
+      end
+
+      if should_resolve then
+        self.pending[key] = nil
+        pending.respond({
+          type = "response",
+          requestId = pending.original.requestId,
+          resultType = "error",
+          error = "no-client-found",
+        })
+      end
+    end
+  end
 end
 
 function Router:_handle_initialize(conn_id, message, respond)

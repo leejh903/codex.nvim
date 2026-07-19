@@ -113,4 +113,101 @@ describe("codex-ide.router", function()
     assert.are.equal("success", ext_sent[1].resultType)
     assert.are.equal("req-3", ext_sent[1].requestId)
   end)
+
+  it("resolves the pending request with no-client-found when the last awaited client disconnects mid-discovery", function()
+    local router = router_module.new()
+
+    local client_a_send, client_a_sent = capture()
+    local client_a_id = router:register(client_a_send)
+    router:handle_message(client_a_id, {
+      type = "request", requestId = "init-a", method = "initialize", params = { clientType = "neovim" },
+    }, client_a_send)
+
+    local client_b_send, client_b_sent = capture()
+    local client_b_id = router:register(client_b_send)
+    router:handle_message(client_b_id, {
+      type = "request", requestId = "init-b", method = "initialize", params = { clientType = "neovim" },
+    }, client_b_send)
+
+    local ext_respond, ext_sent = capture()
+    router:handle_message("ext-1", {
+      type = "request", requestId = "req-4", method = "ide-context",
+      params = { workspaceRoot = "/project-x" },
+    }, ext_respond)
+
+    local function find_discovery(sent)
+      for _, msg in ipairs(sent) do
+        if msg.type == "client-discovery-request" then
+          return msg
+        end
+      end
+      return nil
+    end
+    local discovery_a = find_discovery(client_a_sent)
+    local discovery_b = find_discovery(client_b_sent)
+    assert.is_not_nil(discovery_a)
+    assert.is_not_nil(discovery_b)
+
+    -- A answers "no"; B is now the sole remaining awaited client.
+    router:handle_message(client_a_id, {
+      type = "client-discovery-response", requestId = discovery_a.requestId,
+      response = { canHandle = false },
+    }, client_a_send)
+
+    -- B disconnects before ever answering.
+    router:unregister(client_b_id)
+
+    assert.are.equal(1, #ext_sent)
+    assert.are.equal("response", ext_sent[1].type)
+    assert.are.equal("error", ext_sent[1].resultType)
+    assert.are.equal("no-client-found", ext_sent[1].error)
+    assert.are.equal("req-4", ext_sent[1].requestId)
+  end)
+
+  it("resolves the pending request with no-client-found when the client disconnects after being forwarded the request", function()
+    local router = router_module.new()
+
+    local client_send, client_sent = capture()
+    local client_id = router:register(client_send)
+    router:handle_message(client_id, {
+      type = "request", requestId = "init-c", method = "initialize", params = { clientType = "neovim" },
+    }, client_send)
+
+    local ext_respond, ext_sent = capture()
+    router:handle_message("ext-1", {
+      type = "request", requestId = "req-5", method = "ide-context",
+      params = { workspaceRoot = "/project-y" },
+    }, ext_respond)
+
+    local discovery
+    for _, msg in ipairs(client_sent) do
+      if msg.type == "client-discovery-request" then
+        discovery = msg
+      end
+    end
+    assert.is_not_nil(discovery)
+
+    -- Client says it can handle it, so the router forwards the real request.
+    router:handle_message(client_id, {
+      type = "client-discovery-response", requestId = discovery.requestId,
+      response = { canHandle = true },
+    }, client_send)
+
+    local forwarded
+    for _, msg in ipairs(client_sent) do
+      if msg.type == "request" and msg.method == "ide-context" then
+        forwarded = msg
+      end
+    end
+    assert.is_not_nil(forwarded)
+
+    -- Client disconnects before ever answering the forwarded request.
+    router:unregister(client_id)
+
+    assert.are.equal(1, #ext_sent)
+    assert.are.equal("response", ext_sent[1].type)
+    assert.are.equal("error", ext_sent[1].resultType)
+    assert.are.equal("no-client-found", ext_sent[1].error)
+    assert.are.equal("req-5", ext_sent[1].requestId)
+  end)
 end)
