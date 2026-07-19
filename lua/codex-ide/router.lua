@@ -115,15 +115,40 @@ function Router:_handle_incoming_request(conn_id, message, respond)
     return
   end
 
+  -- Populate `awaiting` for every target *before* sending to any of them.
+  -- The loopback client (the router's own Neovim instance, registered in
+  -- init.lua) answers `.send()` synchronously -- it's a same-process
+  -- function call, not a real round trip over a socket -- so if `awaiting`
+  -- were built up one target at a time interleaved with each send (as a
+  -- single combined loop), the loopback's synchronous response arrives and
+  -- calls _handle_discovery_response *before* the loop has added the next
+  -- target to `awaiting`. With only the loopback (itself already removed)
+  -- in `awaiting`, `next(pending.awaiting) == nil` looks true prematurely,
+  -- so the pending request resolves as `no-client-found` and self.pending
+  -- is deleted -- then the loop's next iteration crashes trying to index
+  -- the now-nil pending entry, and every other real target (e.g. a second
+  -- Neovim instance connected over the actual socket) never even receives
+  -- the discovery broadcast. Confirmed in Task 10 with two real Neovim
+  -- processes: A (router, with its own loopback client) and B (a real
+  -- socket-connected client) -- a request whose workspaceRoot only B could
+  -- answer crashed here with "attempt to index a nil value" as soon as the
+  -- loopback (whose own cwd didn't match) was iterated before B, and B
+  -- never received the client-discovery-request at all. router_spec.lua
+  -- never caught this because its fake `send` functions only record
+  -- messages -- none of them synchronously calls back into the router the
+  -- way the real loopback client does.
   local discovery_request_id = new_uuid()
+  local awaiting = {}
+  for _, target_id in ipairs(targets) do
+    awaiting[target_id] = true
+  end
   self.pending[discovery_request_id] = {
     respond = respond,
     original = message,
-    awaiting = {},
+    awaiting = awaiting,
   }
 
   for _, target_id in ipairs(targets) do
-    self.pending[discovery_request_id].awaiting[target_id] = true
     self.clients[target_id].send({
       type = "client-discovery-request",
       requestId = discovery_request_id,

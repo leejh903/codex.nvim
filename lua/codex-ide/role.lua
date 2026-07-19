@@ -33,6 +33,25 @@ function M.acquire(path, callbacks, deps, on_result)
   local settled = false
   local client_handle
 
+  -- socket.listen's reader invokes on_message(conn_id, message) (there can
+  -- be many connections on a server handle) but socket.connect's reader
+  -- invokes on_message(message) (a client handle only ever has the one
+  -- connection to the router, so there's no conn_id to report). callbacks.on_message
+  -- is written to the 2-arg (conn_id, message) shape shared with the router
+  -- path -- see init.lua's on_message, which ignores conn_id whenever
+  -- session.role == "client" -- so adapt the 1-arg client callback to that
+  -- shape here rather than forcing every caller to branch on which socket
+  -- role it ended up with. Confirmed missing in Task 10: two real Neovim
+  -- instances reproduced `attempt to index local 'message' (a nil value)`
+  -- in init.lua's handle_message_as_client, because the client-role branch
+  -- was receiving the real message table in the `conn_id` parameter slot
+  -- and nil in `message`. No existing unit test caught this: role_spec.lua's
+  -- fake socket.connect never invokes on_message at all, and init_spec.lua's
+  -- client-role test never delivers an inbound message to the client.
+  local function client_on_message(message)
+    callbacks.on_message(nil, message)
+  end
+
   local wrapped_on_connect = function()
     if settled then
       return
@@ -62,7 +81,7 @@ function M.acquire(path, callbacks, deps, on_result)
     on_result("router", retry_handle)
   end
 
-  client_handle = socket.connect(path, callbacks.on_message, wrapped_on_connect, wrapped_on_disconnect)
+  client_handle = socket.connect(path, client_on_message, wrapped_on_connect, wrapped_on_disconnect)
 end
 
 return M

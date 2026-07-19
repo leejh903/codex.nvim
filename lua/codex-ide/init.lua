@@ -53,6 +53,15 @@ local function start_session(path)
   local router_instance = router_module.new()
   session.router_instance = router_instance
 
+  -- router.lua's Router:register() mints its own "nvim-N" id and hands it
+  -- back -- it does not accept an externally chosen id (see router.lua's
+  -- contract, exercised as-is by router_spec.lua). socket.lua separately
+  -- mints its own "conn-N" id per accepted connection, and on_message
+  -- below is invoked with *that* id. The two id spaces are unrelated, so
+  -- this map translates socket-level conn_id -> router-level conn_id for
+  -- every connection accepted while acting as router.
+  local router_conn_id_by_socket_conn_id = {}
+
   local function workspace_ctx()
     local buffer_paths = {}
     for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
@@ -91,9 +100,17 @@ local function start_session(path)
   role.acquire(path, {
     on_message = function(conn_id, message)
       if session.role == "router" then
-        router_instance:handle_message(conn_id, message, function(reply)
-          require("codex-ide.socket").send(session.handle, conn_id, reply)
-        end)
+        local router_conn_id = router_conn_id_by_socket_conn_id[conn_id]
+        if router_conn_id then
+          router_instance:handle_message(router_conn_id, message, function(reply)
+            require("codex-ide.socket").send(session.handle, conn_id, reply)
+          end)
+        end
+        -- No router_conn_id means on_connect hasn't registered this
+        -- connection yet (or it already disconnected) -- drop the message
+        -- rather than erroring; a legitimate client always waits for the
+        -- connection to be established before sending, so on_connect will
+        -- have already run by the time any real message arrives.
       elseif session.role == "client" then
         handle_message_as_client(message, function(reply)
           require("codex-ide.socket").send(session.handle, nil, reply)
@@ -105,6 +122,46 @@ local function start_session(path)
       -- anything before its own initialize round-trip completes (see
       -- on_result below) -- so this branch is not expected to be reachable
       -- in practice; verify under real load in Task 9.
+    end,
+    -- Register every real socket connection accepted while we're the
+    -- router, mirroring the loopback registration below. Without this, a
+    -- second real Neovim instance connecting as a client sends
+    -- `initialize` over the socket, and router.lua's _handle_initialize
+    -- silently no-ops (`if self.clients[conn_id] then ... end` with no
+    -- else) because conn_id was never registered -- the connecting
+    -- instance gets a success response and never notices, but the router's
+    -- registry never learns about it, so it's permanently excluded from
+    -- `_registered_clients()` and therefore from every future discovery
+    -- broadcast. Confirmed in Task 10: two real Neovim instances, A as
+    -- router and B as client, reproduced this exactly -- routing an
+    -- ide-context request scoped to B's own workspaceRoot always returned
+    -- `no-client-found`, while the same request scoped to A's (the
+    -- router's loopback) workspaceRoot succeeded, because only the
+    -- loopback path ever called router_instance:register(). No unit test
+    -- caught this: router_spec.lua always calls router:register() itself
+    -- before simulating messages, and init_spec.lua only ever exercises
+    -- the router's own loopback client, never a second real connection.
+    -- `on_connect` is only invoked for the router's socket.listen (per
+    -- socket.lua's contract; socket.connect never receives a conn_id at
+    -- all), so `session.role == "router"` here is not a race -- it's set
+    -- synchronously before role.acquire's own bind succeeds and on_result
+    -- fires, and on_connect can't fire before that for a listen handle.
+    on_connect = function(conn_id)
+      if session.role == "router" then
+        local router_conn_id = router_instance:register(function(message)
+          require("codex-ide.socket").send(session.handle, conn_id, message)
+        end)
+        router_conn_id_by_socket_conn_id[conn_id] = router_conn_id
+      end
+    end,
+    on_disconnect = function(conn_id)
+      if session.role == "router" then
+        local router_conn_id = router_conn_id_by_socket_conn_id[conn_id]
+        if router_conn_id then
+          router_conn_id_by_socket_conn_id[conn_id] = nil
+          router_instance:unregister(router_conn_id)
+        end
+      end
     end,
   }, nil, function(acquired_role, handle)
     session.role = acquired_role
