@@ -14,12 +14,19 @@ local defaults = {
   cmd = "codex",
   split_side = "right",
   split_width_percentage = 0.30,
-  -- Codex has no CLI flag/config option to start with IDE context already
-  -- on (confirmed against codex-rs/tui/src/chatwidget/constructor.rs this
-  -- session: IdeContextState::default() always starts disabled) -- the only
-  -- way to enable it is the literal `/ide` slash command inside its own
-  -- prompt. When true, auto_send_ide types it in automatically once the TUI
-  -- has finished booting, so the user never has to do it by hand.
+  -- Codex has no CLI flag/config option documented for starting with IDE
+  -- context already on (codex-rs/tui/src/chatwidget/constructor.rs shows
+  -- IdeContextState::default() always starts disabled) -- but empirically,
+  -- passing "/ide" as codex's positional [PROMPT] argument (i.e. launching
+  -- with `codex /ide` instead of typing it after boot) DOES enable it:
+  -- verified against the real binary (v0.144.6) this session, which
+  -- responded "IDE workspace connected: <cwd>. What would you like me to
+  -- inspect or change?" immediately after boot, with no further input sent.
+  -- Simpler and more reliable than an earlier version of this module that
+  -- polled the terminal buffer for a ready banner and typed "/ide" in after
+  -- the fact -- that approach had a real bug (a combined "/ide\r" chansend
+  -- left the text typed but unsubmitted) and was inherently more fragile
+  -- than just asking codex to do it from the start.
   auto_enable_ide = true,
 }
 
@@ -58,58 +65,10 @@ local function resolve_snacks(deps)
   return Snacks
 end
 
--- Text that shows up in the real Codex TUI's buffer once it's finished
--- booting and is ready for input -- matches the markers this session's
--- Task 9/10 probes already validated against the real binary (v0.144.5).
-local READY_MARKERS = { "model:", "Explain this codebase", ">_ OpenAI Codex" }
-
----Polls a newly-opened terminal's buffer for the Codex TUI's ready banner,
----then sends `/ide` once (never presses anything after -- the user's own
----next keystroke, or nothing, follows). Gives up silently after
----`max_attempts` if the banner never appears (e.g. `codex` failed to start),
----since auto-enable is a convenience, not something worth erroring over.
----@param term table the newly opened terminal instance
----@param deps table|nil { defer_fn = fun(cb, ms), chansend = fun(chan, data) } overrides for testing
-local function auto_send_ide(term, deps)
-  deps = deps or {}
-  local defer_fn = deps.defer_fn or vim.defer_fn
-  local chansend = deps.chansend or vim.fn.chansend
-
-  local attempts = 0
-  local max_attempts = 30 -- ~15s at 500ms, matching this session's validated boot-time headroom
-
-  local function check()
-    attempts = attempts + 1
-    if not (term.buf and vim.api.nvim_buf_is_valid(term.buf)) then
-      return
-    end
-
-    local text = table.concat(vim.api.nvim_buf_get_lines(term.buf, 0, -1, false), "\n")
-    local ready = false
-    for _, marker in ipairs(READY_MARKERS) do
-      if text:find(marker, 1, true) then
-        ready = true
-        break
-      end
-    end
-
-    if ready then
-      chansend(vim.bo[term.buf].channel, "/ide\r")
-      return
-    end
-
-    if attempts < max_attempts then
-      defer_fn(check, 500)
-    end
-  end
-
-  defer_fn(check, 500)
-end
-
 ---Ensures a terminal instance exists (opening one if needed) without
 ---toggling an already-open one shut. Shared by focus() and send_selection(),
 ---which both need the terminal open+visible, never closed as a side effect.
----@param deps table|nil { snacks = <Snacks module>, defer_fn, chansend } overrides for testing
+---@param deps table|nil { snacks = <Snacks module> } overrides the real Snacks require for testing
 ---@return table|nil terminal the live Snacks terminal instance, or nil if unavailable
 local function ensure_open(deps)
   local term = M.state.terminal
@@ -126,7 +85,12 @@ local function ensure_open(deps)
   end
 
   local config = M.state.config
-  local new_term = Snacks.terminal.open({ config.cmd }, {
+  local cmd = { config.cmd }
+  if config.auto_enable_ide then
+    table.insert(cmd, "/ide")
+  end
+
+  local new_term = Snacks.terminal.open(cmd, {
     win = {
       position = config.split_side,
       width = config.split_width_percentage,
@@ -134,11 +98,6 @@ local function ensure_open(deps)
     },
   })
   M.state.terminal = new_term
-
-  if new_term and config.auto_enable_ide then
-    auto_send_ide(new_term, deps)
-  end
-
   return new_term
 end
 
