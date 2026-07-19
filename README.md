@@ -9,11 +9,22 @@ Claude Code. Does not manage a terminal itself; pair it with a plugin that
 launches the real `codex` binary (built and tested against
 `ishiooon/codex.nvim`'s right-side terminal panel).
 
+**Note on `ishiooon/codex.nvim`:** that plugin launches a real terminal
+running the real `codex` binary, which is the part this project depends on
+and pairs with. It *also* separately ships its own IDE-integration
+mechanism (a reimplementation of Claude Code's lockfile + WebSocket
+scheme, with the env vars renamed) that is unrelated to and unused by
+`codex-ide.nvim` — and, per the design spec, was verified non-functional
+against the real Codex IPC protocol this project implements. `/ide`
+working is entirely this project's doing, running independently alongside
+`ishiooon/codex.nvim`'s terminal; do not confuse the two.
+
 ## Why this exists
 
 No other Neovim `codex.nvim` plugin found (as of 2026-07) implements the
 protocol Codex's own `/ide` command actually speaks. See
-`docs/protocol-notes.md` for the wire protocol details and how they were
+`docs/superpowers/specs/2026-07-19-codex-ide-nvim-design.md` in the
+dotfiles nvim config repo for the wire protocol details and how they were
 confirmed against both the `openai/codex` Rust source and a
 reverse-engineered VS Code extension reference.
 
