@@ -87,4 +87,60 @@ describe("codex-ide.socket", function()
 
     socket.close(server)
   end)
+
+  it("creates a missing parent directory (mode 0700) before binding, and stays idempotent on retry", function()
+    -- Regression test for Task 9: the real Codex TUI is always the IPC
+    -- *client* and never creates the socket's parent directory itself --
+    -- see openai/codex's tui/src/ide_context/ipc.rs::validate_unix_socket_path,
+    -- which requires the parent to already exist (owned by the current
+    -- user, not group/world-writable) before it will even attempt to
+    -- connect. Whichever side binds (us, playing router) must create that
+    -- directory first. socket.lua's M.listen() previously called
+    -- uv pipe:bind() directly, which fails with EACCES when the parent
+    -- doesn't exist -- true on a fresh machine, and never caught here
+    -- before because every other test in this file binds a flat path
+    -- directly under /tmp, which always exists.
+    --
+    -- NOTE on uniqueness: `math.random` is unseeded per-process, so plain
+    -- `math.random(1, 1e9)` returns the *same* value across separate
+    -- `nvim --headless` invocations (verified empirically) -- harmless for
+    -- the other tests' flat, self-closed `.sock` files, but this test's
+    -- precondition assertion needs the parent directory to genuinely not
+    -- exist yet, so mix in `vim.loop.hrtime()` (real per-process wall
+    -- time) for actual uniqueness, and remove the directory tree
+    -- afterwards so reruns never depend on luck either way.
+    local unique = tostring(math.random(1, 1e9)) .. "-" .. tostring(vim.loop.hrtime())
+    local parent_dir = "/tmp/codex-ide-test-" .. unique .. "/nested/sub"
+    local sock_path = parent_dir .. "/test.sock"
+
+    assert.are.equal(0, vim.fn.isdirectory(parent_dir), "precondition: parent dir must not exist yet")
+
+    local ok, err_msg = pcall(function()
+      local server1, err1 = socket.listen(sock_path, function() end)
+      assert.is_not_nil(server1)
+      assert.is_nil(err1)
+      assert.are.equal(1, vim.fn.isdirectory(parent_dir), "parent dir should now exist")
+
+      local mode = vim.fn.getfperm(parent_dir)
+      assert.are.equal("rwx------", mode, "parent dir should be owner-only (0700), not group/world-writable")
+
+      socket.close(server1)
+
+      -- Idempotency: listening again after the parent dir already exists
+      -- (e.g. a second start_session/role.acquire on a subsequent run) must
+      -- not error or attempt to double-create it.
+      local sock_path2 = parent_dir .. "/test2.sock"
+      local server2, err2 = socket.listen(sock_path2, function() end)
+      assert.is_not_nil(server2)
+      assert.is_nil(err2)
+
+      socket.close(server2)
+    end)
+
+    vim.fn.delete("/tmp/codex-ide-test-" .. unique, "rf")
+
+    if not ok then
+      error(err_msg, 0)
+    end
+  end)
 end)
