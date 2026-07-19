@@ -55,6 +55,114 @@ describe("codex-ide.init", function()
     assert.are.equal(0, #codex_ide.status())
   end)
 
+  it("registers a second real socket-connected client and routes to it via discovery, alongside the loopback", function()
+    -- Regression test for Task 10's Bug 2 and Bug 3, found together via two
+    -- real Neovim processes and only reproducible with a genuine second
+    -- socket connection participating in discovery alongside the router's
+    -- own loopback client -- router_spec.lua's fakes never register a
+    -- second target without the test doing it explicitly, and never have
+    -- a target answer asynchronously after a synchronous loopback response,
+    -- so neither bug was reachable from the existing suite.
+    --
+    -- Bug 2: init.lua never wired on_connect/on_disconnect into
+    -- role.acquire's callbacks, so a real accepted socket connection was
+    -- never registered with router_instance -- it got a success reply to
+    -- its own `initialize` request (so it never noticed) but was
+    -- permanently excluded from `_registered_clients()` and thus from
+    -- every future discovery broadcast.
+    --
+    -- Bug 3: router.lua's _handle_incoming_request built `awaiting` and
+    -- sent to each discovery target in one interleaved loop. The router's
+    -- own loopback client answers .send() synchronously (same-process call,
+    -- not a real round trip), so when it was the only target in `awaiting`
+    -- so far, its synchronous non-matching response emptied `awaiting`
+    -- before the loop added the next (real) target, made the pending
+    -- request look fully resolved, and deleted it -- crashing on the next
+    -- loop iteration and never delivering the broadcast to the real target.
+    --
+    -- This test's own workspaceRoot ("/tmp/codex-ide-second-client-workspace")
+    -- deliberately doesn't match this process's own cwd (the plugin repo),
+    -- so only the second, scripted client can legitimately answer
+    -- canHandle=true -- if the loopback were asked first and its
+    -- synchronous "no" corrupted `awaiting` (Bug 3), or if the second
+    -- client were never registered at all (Bug 2), this request would come
+    -- back as `no-client-found` or the router would error, not succeed
+    -- with the second client's own state.
+    local sock_path = tmp_sock_path()
+    codex_ide.setup({ socket_paths = { sock_path } })
+    codex_ide.start()
+
+    local status = codex_ide.status()
+    assert.are.equal("router", status[1].role)
+
+    local socket = require("codex-ide.socket")
+    local second_client_workspace_root = "/tmp/codex-ide-second-client-workspace"
+
+    -- A second, genuinely separate socket connection to the same path the
+    -- router is listening on -- this is what exercises socket.lua's real
+    -- accept/on_connect path a second time (the first being the router's
+    -- own bind), which is what Bug 2's fix (on_connect -> register) must
+    -- handle correctly.
+    local second_client
+    second_client = socket.connect(sock_path, function(message)
+      if message.type == "client-discovery-request" then
+        local workspace_root = message.request and message.request.params and message.request.params.workspaceRoot
+        socket.send(second_client, nil, {
+          type = "client-discovery-response",
+          requestId = message.requestId,
+          response = { canHandle = workspace_root == second_client_workspace_root },
+        })
+      elseif message.type == "request" and message.method == "ide-context" then
+        socket.send(second_client, nil, {
+          type = "response",
+          requestId = message.requestId,
+          resultType = "success",
+          method = "ide-context",
+          result = { ideContext = { activeFile = vim.NIL, openTabs = { { label = "second-client-marker.lua" } } } },
+        })
+      end
+    end)
+
+    vim.wait(500, function() return true end, 50) -- let the connection establish
+
+    socket.send(second_client, nil, {
+      type = "request",
+      requestId = "second-client-init",
+      method = "initialize",
+      params = { clientType = "neovim" },
+    })
+
+    vim.wait(500, function() return true end, 50) -- let initialize round-trip and register
+
+    -- One-shot external caller, scoped to a workspaceRoot only the second
+    -- client can answer for (not this process's own loopback cwd).
+    local received = nil
+    local ext = socket.connect(sock_path, function(message)
+      received = message
+    end)
+
+    vim.wait(500, function() return true end, 50)
+
+    socket.send(ext, nil, {
+      type = "request",
+      requestId = "route-to-second-client",
+      method = "ide-context",
+      params = { workspaceRoot = second_client_workspace_root },
+    })
+
+    vim.wait(1500, function() return received ~= nil end, 50)
+
+    assert.is_not_nil(received)
+    assert.are.equal("response", received.type)
+    assert.are.equal("route-to-second-client", received.requestId)
+    assert.are.equal("success", received.resultType)
+    assert.is_not_nil(received.result)
+    assert.are.equal("second-client-marker.lua", received.result.ideContext.openTabs[1].label)
+
+    socket.close(ext)
+    socket.close(second_client)
+  end)
+
   it("start() becomes a client and sends initialize when the path is already bound", function()
     local sock_path = tmp_sock_path()
 
