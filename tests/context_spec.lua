@@ -5,7 +5,11 @@ describe("codex.context", function()
   local bufnr
 
   before_each(function()
-    bufnr = vim.api.nvim_create_buf(false, true)
+    -- scratch=false: a real, normal buffer (buftype==""), matching what
+    -- `:e file.lua` produces -- snapshot()'s activeFile fallback now keys
+    -- off buftype=="" specifically (see the "special buffer" tests below),
+    -- so a buftype=="nofile" scratch buffer would no longer qualify.
+    bufnr = vim.api.nvim_create_buf(false, false)
     vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, {
       "line one",
       "line two",
@@ -107,6 +111,60 @@ describe("codex.context", function()
       assert.are.same({ line = 1, character = 3 }, snap.activeFile.selection.start)
       assert.are.same({ line = 1, character = 3 }, snap.activeFile.selection["end"])
       assert.are.equal("", snap.activeFile.activeSelectionContent)
+    end)
+
+    it("falls back to the last real file (and its last cursor pos) when the current buffer is a special buffer like a terminal", function()
+      -- Reset codex.current_file's module-level state so this test doesn't
+      -- depend on tracking left over from an earlier test in this process.
+      local current_file = require("codex.current_file")
+      current_file.state.current_file = nil
+      current_file.state.current_bufnr = nil
+      current_file.state.last_cursor = nil
+      current_file.setup()
+
+      vim.api.nvim_buf_set_name(bufnr, "/private/tmp/codex-snapshot-fallback-test.lua")
+      vim.api.nvim_set_current_buf(bufnr)
+      vim.api.nvim_win_set_cursor(0, { 2, 3 }) -- line 2 (1-indexed), col 3 (0-indexed)
+
+      -- Switch to a terminal buffer, mirroring the :Codex terminal -- a
+      -- real buftype=="terminal" buffer with a non-empty auto-generated
+      -- (term://...) name, so nvim_buf_get_name alone can't tell it apart
+      -- from a real file.
+      vim.cmd("botright new")
+      local term_win = vim.api.nvim_get_current_win()
+      local term_buf = vim.api.nvim_get_current_buf()
+      vim.fn.termopen({ "sleep", "60" })
+      vim.api.nvim_set_current_buf(term_buf)
+
+      local snap = context.snapshot("/private/tmp")
+      assert.are.equal("codex-snapshot-fallback-test.lua", snap.activeFile.label)
+      assert.are.equal("/private/tmp/codex-snapshot-fallback-test.lua", snap.activeFile.fsPath)
+      assert.are.same({ line = 1, character = 3 }, snap.activeFile.selection.start)
+      assert.are.same({ line = 1, character = 3 }, snap.activeFile.selection["end"])
+
+      vim.fn.jobstop(vim.bo[term_buf].channel)
+      vim.api.nvim_win_close(term_win, true)
+      vim.api.nvim_buf_delete(term_buf, { force = true })
+    end)
+
+    it("reports activeFile as vim.NIL when the current buffer is special and no real file was ever tracked", function()
+      local current_file = require("codex.current_file")
+      current_file.state.current_file = nil
+      current_file.state.current_bufnr = nil
+      current_file.state.last_cursor = nil
+
+      vim.cmd("botright new")
+      local term_win = vim.api.nvim_get_current_win()
+      local term_buf = vim.api.nvim_get_current_buf()
+      vim.fn.termopen({ "sleep", "60" })
+      vim.api.nvim_set_current_buf(term_buf)
+
+      local snap = context.snapshot("/private/tmp")
+      assert.are.equal(vim.NIL, snap.activeFile)
+
+      vim.fn.jobstop(vim.bo[term_buf].channel)
+      vim.api.nvim_win_close(term_win, true)
+      vim.api.nvim_buf_delete(term_buf, { force = true })
     end)
   end)
 end)

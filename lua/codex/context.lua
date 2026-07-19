@@ -1,8 +1,12 @@
 ---@brief Builds an on-demand snapshot of Neovim's current editor state in
 ---the shape Codex's `ide-context` response expects. Pull-based: nothing in
 ---this module tracks state continuously: it reads live buffer/window state
----each time `snapshot()` is called.
+---each time `snapshot()` is called -- except for activeFile's fallback,
+---which consults codex.current_file's own continuously-tracked state (see
+---that module) when the current buffer itself isn't a usable activeFile.
 local M = {}
+
+local current_file = require("codex.current_file")
 
 local MAX_SELECTION_BYTES = 200000
 
@@ -66,14 +70,26 @@ end
 ---{ activeFile = {...} | vim.NIL, openTabs = {...} }
 function M.snapshot(workspace_root)
   local bufnr = vim.api.nvim_get_current_buf()
-  local path = vim.api.nvim_buf_get_name(bufnr)
+  local cursor_pos
 
-  if path == "" then
-    return { activeFile = vim.NIL, openTabs = M.open_tabs(workspace_root) }
+  if vim.bo[bufnr].buftype == "" and vim.api.nvim_buf_get_name(bufnr) ~= "" then
+    local cursor = vim.api.nvim_win_get_cursor(0)
+    cursor_pos = { line = cursor[1] - 1, character = cursor[2] }
+  else
+    -- Current buffer isn't a usable activeFile -- either unnamed, or a
+    -- special buffer like the :Codex terminal (whose buftype=="terminal"
+    -- but whose name is a non-empty term://... URI, so a plain path==""
+    -- check wouldn't catch it). Fall back to the last real file
+    -- codex.current_file tracked, plus the cursor position it was left at.
+    local fallback_bufnr = current_file.get_bufnr()
+    if not fallback_bufnr or not vim.api.nvim_buf_is_valid(fallback_bufnr) then
+      return { activeFile = vim.NIL, openTabs = M.open_tabs(workspace_root) }
+    end
+    bufnr = fallback_bufnr
+    cursor_pos = current_file.get_cursor() or { line = 0, character = 0 }
   end
 
-  local cursor = vim.api.nvim_win_get_cursor(0)
-  local cursor_pos = { line = cursor[1] - 1, character = cursor[2] }
+  local path = vim.api.nvim_buf_get_name(bufnr)
 
   local selection_content, sel_start, sel_end = M.visual_selection(bufnr)
   local start_pos = sel_start or cursor_pos

@@ -60,7 +60,7 @@ describe("codex.client", function()
 
   describe("handle_ide_context_request", function()
     it("wraps context.snapshot in the protocol response shape", function()
-      local bufnr = vim.api.nvim_create_buf(false, true)
+      local bufnr = vim.api.nvim_create_buf(false, false)
       vim.api.nvim_buf_set_name(bufnr, "/home/me/project/a.lua")
       vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "hello" })
       vim.api.nvim_set_current_buf(bufnr)
