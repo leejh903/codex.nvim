@@ -35,6 +35,29 @@ local function attach_reader(pipe, buffer_state, on_message, on_disconnect)
   end)
 end
 
+---Ensures the socket's parent directory exists with mode 0700 before
+---bind(2). The real Codex TUI (the IPC client) never creates this
+---directory itself -- see openai/codex's
+---`tui/src/ide_context/ipc.rs::validate_unix_socket_path`, which requires
+---the parent to already exist, be owned by the current user, and not be
+---group/world-writable (`mode & 0o022 == 0`), and errors out otherwise
+---without ever attempting to create it. Whichever side binds the socket
+---(the "router"/IDE-extension role, i.e. us) is the side responsible for
+---creating it. Confirmed empirically in Task 9: with neither
+---`~/.codex/ipc/` nor `$TMPDIR/codex-ipc/` pre-existing, `uv.new_pipe():bind()`
+---fails with EACCES (libuv's mapping for a missing parent directory on
+---macOS), role.lua's stale-socket-cleanup retry hits the same failure, and
+---codex-ide.nvim silently never binds either path -- so the real `codex`
+---client has nothing to connect to and reports its generic
+---"IDE context could not be enabled" error.
+---@param path string
+local function ensure_parent_dir(path)
+  local parent = vim.fn.fnamemodify(path, ":h")
+  if vim.fn.isdirectory(parent) == 0 then
+    vim.fn.mkdir(parent, "p", "0700")
+  end
+end
+
 ---@param path string socket path to bind and listen on
 ---@param on_message fun(conn_id: string, message: table)
 ---@param on_connect fun(conn_id: string)|nil
@@ -42,6 +65,8 @@ end
 ---@return table|nil server_handle
 ---@return string|nil err
 function M.listen(path, on_message, on_connect, on_disconnect)
+  ensure_parent_dir(path)
+
   local server = uv.new_pipe(false)
   local bind_ok, bind_err = server:bind(path)
   if not bind_ok then
