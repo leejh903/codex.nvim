@@ -17,6 +17,9 @@ end
 local function attach_reader(pipe, buffer_state, on_message, on_disconnect)
   pipe:read_start(function(err, chunk)
     if err then
+      if on_disconnect then
+        vim.schedule(on_disconnect)
+      end
       return
     end
     if not chunk then
