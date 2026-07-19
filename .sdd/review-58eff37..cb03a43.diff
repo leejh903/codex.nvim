@@ -1,0 +1,249 @@
+# Review package: 58eff37e86a784cce19cd8232bd33ab58e95c3ec..cb03a4341de6ea859332f1a533068f21a267d72e
+
+## Commits
+cb03a43 Add regression test for socket.lua's parent-directory creation fix
+c2cbaf0 Add single-instance manual verification probe; fix socket.lua to create parent dir before bind
+
+## Files changed
+ lua/codex-ide/socket.lua               |  25 ++++++++
+ tests/manual/probe_single_instance.lua | 101 +++++++++++++++++++++++++++++++++
+ tests/socket_spec.lua                  |  56 ++++++++++++++++++
+ 3 files changed, 182 insertions(+)
+
+## Diff
+diff --git a/lua/codex-ide/socket.lua b/lua/codex-ide/socket.lua
+index a385bb0..b1dc9c1 100644
+--- a/lua/codex-ide/socket.lua
++++ b/lua/codex-ide/socket.lua
+@@ -28,27 +28,52 @@ local function attach_reader(pipe, buffer_state, on_message, on_disconnect)
+     local messages
+     messages, buffer_state.data = frame.feed(buffer_state.data, chunk)
+     for _, message in ipairs(messages) do
+       vim.schedule(function()
+         on_message(message)
+       end)
+     end
+   end)
+ end
+ 
++---Ensures the socket's parent directory exists with mode 0700 before
++---bind(2). The real Codex TUI (the IPC client) never creates this
++---directory itself -- see openai/codex's
++---`tui/src/ide_context/ipc.rs::validate_unix_socket_path`, which requires
++---the parent to already exist, be owned by the current user, and not be
++---group/world-writable (`mode & 0o022 == 0`), and errors out otherwise
++---without ever attempting to create it. Whichever side binds the socket
++---(the "router"/IDE-extension role, i.e. us) is the side responsible for
++---creating it. Confirmed empirically in Task 9: with neither
++---`~/.codex/ipc/` nor `$TMPDIR/codex-ipc/` pre-existing, `uv.new_pipe():bind()`
++---fails with EACCES (libuv's mapping for a missing parent directory on
++---macOS), role.lua's stale-socket-cleanup retry hits the same failure, and
++---codex-ide.nvim silently never binds either path -- so the real `codex`
++---client has nothing to connect to and reports its generic
++---"IDE context could not be enabled" error.
++---@param path string
++local function ensure_parent_dir(path)
++  local parent = vim.fn.fnamemodify(path, ":h")
++  if vim.fn.isdirectory(parent) == 0 then
++    vim.fn.mkdir(parent, "p", "0700")
++  end
++end
++
+ ---@param path string socket path to bind and listen on
+ ---@param on_message fun(conn_id: string, message: table)
+ ---@param on_connect fun(conn_id: string)|nil
+ ---@param on_disconnect fun(conn_id: string)|nil
+ ---@return table|nil server_handle
+ ---@return string|nil err
+ function M.listen(path, on_message, on_connect, on_disconnect)
++  ensure_parent_dir(path)
++
+   local server = uv.new_pipe(false)
+   local bind_ok, bind_err = server:bind(path)
+   if not bind_ok then
+     server:close()
+     return nil, tostring(bind_err)
+   end
+ 
+   local handle = { kind = "server", pipe = server, path = path, conns = {} }
+ 
+   local listen_ok, listen_err = server:listen(128, function(err)
+diff --git a/tests/manual/probe_single_instance.lua b/tests/manual/probe_single_instance.lua
+new file mode 100644
+index 0000000..27b53e9
+--- /dev/null
++++ b/tests/manual/probe_single_instance.lua
+@@ -0,0 +1,101 @@
++-- tests/manual/probe_single_instance.lua
++-- Run with: nvim --headless -c "luafile tests/manual/probe_single_instance.lua"
++-- from inside a git-trusted directory (accepts the Codex trust prompt).
++-- Requires a codex.nvim-family plugin to already be installed and configured
++-- (the user's config currently uses ishiooon/codex.nvim). This script only
++-- depends on `:Codex` opening a real terminal buffer (buftype == "terminal")
++-- running the actual `codex` CLI -- it detects that generically, not by
++-- plugin name, so it works the same regardless of which codex.nvim fork
++-- provides the `:Codex` command.
++
++local OUT = os.getenv("PROBE_OUT") or "/tmp/codex_ide_probe_single.txt"
++local log_lines = {}
++local function log(s)
++  table.insert(log_lines, s)
++  vim.fn.writefile(log_lines, OUT)
++end
++
++local function buf_text(buf)
++  return table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
++end
++
++vim.opt.runtimepath:append(vim.fn.getcwd())
++require("codex-ide").setup()
++require("codex-ide").start()
++log("codex-ide started, status=" .. vim.inspect(require("codex-ide").status()))
++
++vim.cmd("Codex")
++
++local termbuf
++for _ = 1, 20 do
++  for _, w in ipairs(vim.api.nvim_list_wins()) do
++    local b = vim.api.nvim_win_get_buf(w)
++    if vim.bo[b].buftype == "terminal" then
++      termbuf = b
++    end
++  end
++  if termbuf then
++    break
++  end
++  vim.wait(300, function() return false end, 100)
++end
++log("termbuf=" .. tostring(termbuf))
++if not termbuf then
++  log("NO TERMINAL BUFFER FOUND")
++  vim.cmd("qa!")
++  return
++end
++local chan = vim.bo[termbuf].channel
++
++local saw_trust = false
++for _ = 1, 15 do
++  vim.wait(1000, function() return false end, 200)
++  if buf_text(termbuf):find("trust") then
++    saw_trust = true
++    break
++  end
++end
++log("saw_trust=" .. tostring(saw_trust))
++if saw_trust then
++  vim.fn.chansend(chan, "\r")
++end
++
++local saw_main = false
++for _ = 1, 15 do
++  vim.wait(1000, function() return false end, 200)
++  local text = buf_text(termbuf)
++  if text:find("model:") or text:find("Explain this codebase") then
++    saw_main = true
++    break
++  end
++end
++log("saw_main=" .. tostring(saw_main))
++
++log("sending /ide + enter")
++vim.fn.chansend(chan, "/ide")
++vim.wait(700, function() return false end, 100)
++vim.fn.chansend(chan, "\r")
++
++local final_text = ""
++for i = 1, 8 do
++  vim.wait(2000, function() return false end, 200)
++  final_text = buf_text(termbuf)
++  if final_text:find("could not be enabled") or final_text:find("activeFile") or final_text:find("Active file") then
++    break
++  end
++  log(("snapshot %d"):format(i))
++end
++
++log("--- final buffer ---")
++for _, l in ipairs(vim.api.nvim_buf_get_lines(termbuf, 0, -1, false)) do
++  log("| " .. l)
++end
++
++local success = not final_text:find("could not be enabled")
++log("RESULT: " .. (success and "SUCCESS -- IDE context accepted" or "FAILURE -- still rejected"))
++
++for _, path in ipairs(require("codex-ide").state.socket_paths) do
++  log("socket path checked: " .. path .. " exists=" .. tostring(vim.loop.fs_stat(path) ~= nil))
++end
++
++vim.cmd("qa!")
+diff --git a/tests/socket_spec.lua b/tests/socket_spec.lua
+index ef985e3..41fc693 100644
+--- a/tests/socket_spec.lua
++++ b/tests/socket_spec.lua
+@@ -80,11 +80,67 @@ describe("codex-ide.socket", function()
+     local client = socket.connect(sock_path, function() end)
+ 
+     vim.wait(500, function() return true end, 50) -- let the connection establish
+     socket.close(client)
+ 
+     vim.wait(1000, function() return server_disconnected end, 20)
+     assert.is_true(server_disconnected)
+ 
+     socket.close(server)
+   end)
++
++  it("creates a missing parent directory (mode 0700) before binding, and stays idempotent on retry", function()
++    -- Regression test for Task 9: the real Codex TUI is always the IPC
++    -- *client* and never creates the socket's parent directory itself --
++    -- see openai/codex's tui/src/ide_context/ipc.rs::validate_unix_socket_path,
++    -- which requires the parent to already exist (owned by the current
++    -- user, not group/world-writable) before it will even attempt to
++    -- connect. Whichever side binds (us, playing router) must create that
++    -- directory first. socket.lua's M.listen() previously called
++    -- uv pipe:bind() directly, which fails with EACCES when the parent
++    -- doesn't exist -- true on a fresh machine, and never caught here
++    -- before because every other test in this file binds a flat path
++    -- directly under /tmp, which always exists.
++    --
++    -- NOTE on uniqueness: `math.random` is unseeded per-process, so plain
++    -- `math.random(1, 1e9)` returns the *same* value across separate
++    -- `nvim --headless` invocations (verified empirically) -- harmless for
++    -- the other tests' flat, self-closed `.sock` files, but this test's
++    -- precondition assertion needs the parent directory to genuinely not
++    -- exist yet, so mix in `vim.loop.hrtime()` (real per-process wall
++    -- time) for actual uniqueness, and remove the directory tree
++    -- afterwards so reruns never depend on luck either way.
++    local unique = tostring(math.random(1, 1e9)) .. "-" .. tostring(vim.loop.hrtime())
++    local parent_dir = "/tmp/codex-ide-test-" .. unique .. "/nested/sub"
++    local sock_path = parent_dir .. "/test.sock"
++
++    assert.are.equal(0, vim.fn.isdirectory(parent_dir), "precondition: parent dir must not exist yet")
++
++    local ok, err_msg = pcall(function()
++      local server1, err1 = socket.listen(sock_path, function() end)
++      assert.is_not_nil(server1)
++      assert.is_nil(err1)
++      assert.are.equal(1, vim.fn.isdirectory(parent_dir), "parent dir should now exist")
++
++      local mode = vim.fn.getfperm(parent_dir)
++      assert.are.equal("rwx------", mode, "parent dir should be owner-only (0700), not group/world-writable")
++
++      socket.close(server1)
++
++      -- Idempotency: listening again after the parent dir already exists
++      -- (e.g. a second start_session/role.acquire on a subsequent run) must
++      -- not error or attempt to double-create it.
++      local sock_path2 = parent_dir .. "/test2.sock"
++      local server2, err2 = socket.listen(sock_path2, function() end)
++      assert.is_not_nil(server2)
++      assert.is_nil(err2)
++
++      socket.close(server2)
++    end)
++
++    vim.fn.delete("/tmp/codex-ide-test-" .. unique, "rf")
++
++    if not ok then
++      error(err_msg, 0)
++    end
++  end)
+ end)

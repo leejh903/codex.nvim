@@ -1,0 +1,162 @@
+# Review package: 7fc66039616efdf30f1bc88b6d6e212ec03864c4..843ac39bddb2fdc7c7efd752cd251acad04c9cb7
+
+## Commits
+843ac39 Add role.lua: router/client acquisition with stale-socket failover
+
+## Files changed
+ lua/codex-ide/role.lua | 50 ++++++++++++++++++++++++++++
+ tests/role_spec.lua    | 89 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 139 insertions(+)
+
+## Diff
+diff --git a/lua/codex-ide/role.lua b/lua/codex-ide/role.lua
+new file mode 100644
+index 0000000..7c263d6
+--- /dev/null
++++ b/lua/codex-ide/role.lua
+@@ -0,0 +1,50 @@
++---@brief Decides whether this Neovim instance is the router (bound the
++---socket first) or a client (connects to an existing router), with
++---failover: if connecting to an existing socket path fails outright (a
++---stale file left by a crashed former router), delete it and take over as
++---router.
++local M = {}
++
++---@param path string socket path to acquire a role on
++---@param callbacks table { on_message, on_connect, on_disconnect } forwarded
++---to socket.listen/socket.connect
++---@param deps table|nil { socket = <socket module>, delete_file = fun(path) }
++---@return "router"|"client" role
++---@return table handle the listen()/connect() handle for this role
++function M.acquire(path, callbacks, deps)
++  deps = deps or {}
++  local socket = deps.socket or require("codex-ide.socket")
++  local delete_file = deps.delete_file or function(p)
++    vim.fn.delete(p)
++  end
++
++  local server_handle, listen_err = socket.listen(path, callbacks.on_message, callbacks.on_connect, callbacks.on_disconnect)
++  if server_handle then
++    return "router", server_handle
++  end
++
++  -- Bind failed (most likely EADDRINUSE): try connecting as a client.
++  local connect_failed = false
++  local wrapped_on_disconnect = function()
++    connect_failed = true
++    if callbacks.on_disconnect then
++      callbacks.on_disconnect()
++    end
++  end
++
++  local client_handle = socket.connect(path, callbacks.on_message, callbacks.on_connect, wrapped_on_disconnect)
++
++  if not connect_failed then
++    return "client", client_handle
++  end
++
++  -- Stale socket file: nothing was listening. Clean up and take over.
++  delete_file(path)
++  local retry_handle, retry_err = socket.listen(path, callbacks.on_message, callbacks.on_connect, callbacks.on_disconnect)
++  if not retry_handle then
++    error("codex-ide.role: failed to become router after clearing stale socket at " .. path .. ": " .. tostring(retry_err))
++  end
++  return "router", retry_handle
++end
++
++return M
+diff --git a/tests/role_spec.lua b/tests/role_spec.lua
+new file mode 100644
+index 0000000..aace9aa
+--- /dev/null
++++ b/tests/role_spec.lua
+@@ -0,0 +1,89 @@
++-- tests/role_spec.lua
++local role = require("codex-ide.role")
++
++local function make_fake_socket(script)
++  -- `script` is a list describing what listen/connect should do, consumed in order.
++  local calls = { listen = {}, connect = {} }
++  local fake = {}
++
++  function fake.listen(path, on_message, on_connect, on_disconnect)
++    table.insert(calls.listen, path)
++    local step = table.remove(script, 1)
++    if step.action == "listen_ok" then
++      return { kind = "server", path = path }, nil
++    else
++      return nil, step.err
++    end
++  end
++
++  function fake.connect(path, on_message, on_connect, on_disconnect)
++    table.insert(calls.connect, path)
++    local step = table.remove(script, 1)
++    if step.action == "connect_ok" then
++      if on_connect then
++        on_connect()
++      end
++      return { kind = "client", path = path }, nil
++    else
++      if on_disconnect then
++        on_disconnect()
++      end
++      return { kind = "client", path = path }, nil
++    end
++  end
++
++  return fake, calls
++end
++
++describe("codex-ide.role", function()
++  it("becomes the router when bind succeeds", function()
++    local script = { { action = "listen_ok" } }
++    local fake_socket, calls = make_fake_socket(script)
++
++    local acquired_role, handle = role.acquire("/tmp/fake.sock", {}, { socket = fake_socket })
++
++    assert.are.equal("router", acquired_role)
++    assert.are.equal("server", handle.kind)
++    assert.are.same({ "/tmp/fake.sock" }, calls.listen)
++  end)
++
++  it("becomes a client when bind fails with EADDRINUSE and connect succeeds", function()
++    local script = {
++      { action = "listen_fail", err = "EADDRINUSE: address already in use" },
++      { action = "connect_ok" },
++    }
++    local fake_socket, calls = make_fake_socket(script)
++
++    local acquired_role, handle = role.acquire("/tmp/fake.sock", {}, { socket = fake_socket })
++
++    assert.are.equal("client", acquired_role)
++    assert.are.equal("client", handle.kind)
++    assert.are.equal(1, #calls.listen)
++    assert.are.equal(1, #calls.connect)
++  end)
++
++  it("deletes a stale socket file and takes over as router when connect fails", function()
++    local script = {
++      { action = "listen_fail", err = "EADDRINUSE: address already in use" },
++      { action = "connect_fail" }, -- stale file, nothing listening
++      { action = "listen_ok" }, -- retry after deleting the stale file
++    }
++    local fake_socket, calls = make_fake_socket(script)
++
++    local deleted_paths = {}
++    local deps = {
++      socket = fake_socket,
++      delete_file = function(path)
++        table.insert(deleted_paths, path)
++      end,
++    }
++
++    local acquired_role, handle = role.acquire("/tmp/fake.sock", {}, deps)
++
++    assert.are.equal("router", acquired_role)
++    assert.are.equal("server", handle.kind)
++    assert.are.same({ "/tmp/fake.sock" }, deleted_paths)
++    assert.are.equal(2, #calls.listen)
++    assert.are.equal(1, #calls.connect)
++  end)
++end)

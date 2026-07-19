@@ -1,0 +1,114 @@
+# Review package: bc103d217675ea212499799858ae1ff0e42d3e3c..58eff37e86a784cce19cd8232bd33ab58e95c3ec
+
+## Commits
+58eff37 Add statusline.lua: lualine component for router/client status
+
+## Files changed
+ lua/codex-ide/statusline.lua | 39 +++++++++++++++++++++++++++++++++
+ tests/statusline_spec.lua    | 52 ++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 91 insertions(+)
+
+## Diff
+diff --git a/lua/codex-ide/statusline.lua b/lua/codex-ide/statusline.lua
+new file mode 100644
+index 0000000..5a013c6
+--- /dev/null
++++ b/lua/codex-ide/statusline.lua
+@@ -0,0 +1,39 @@
++---@brief lualine component summarizing this Neovim instance's role
++---(router/client) and connected-client count for each active Codex IDE IPC
++---socket session. Purely a formatter: callers pass status data in rather
++---than this module reaching into codex-ide.init itself, so it stays
++---trivially testable.
++local M = {}
++
++---@param status_entries table[] shape matches codex-ide.init's M.status()
++---@return string
++function M.component(status_entries)
++  if #status_entries == 0 then
++    return ""
++  end
++
++  local parts = {}
++  for _, entry in ipairs(status_entries) do
++    if entry.role == "router" then
++      table.insert(parts, string.format("codex-ide:router(%d)", entry.connected_clients))
++    else
++      table.insert(parts, "codex-ide:client")
++    end
++  end
++  return table.concat(parts, " ")
++end
++
++---@param status_fn fun(): table[] typically codex-ide's M.status
++---@return table lualine component spec: { function, cond = function }
++function M.lualine_spec(status_fn)
++  return {
++    function()
++      return M.component(status_fn())
++    end,
++    cond = function()
++      return #status_fn() > 0
++    end,
++  }
++end
++
++return M
+diff --git a/tests/statusline_spec.lua b/tests/statusline_spec.lua
+new file mode 100644
+index 0000000..d8d6a28
+--- /dev/null
++++ b/tests/statusline_spec.lua
+@@ -0,0 +1,52 @@
++-- tests/statusline_spec.lua
++local statusline = require("codex-ide.statusline")
++
++describe("codex-ide.statusline", function()
++  describe("component", function()
++    it("returns an empty string when there are no active sessions", function()
++      assert.are.equal("", statusline.component({}))
++    end)
++
++    it("summarizes a router session with connected clients", function()
++      local text = statusline.component({
++        { path = "/tmp/x.sock", role = "router", connected_clients = 2 },
++      })
++      assert.is_not_nil(text:match("router"))
++      assert.is_not_nil(text:match("2"))
++    end)
++
++    it("summarizes a client session", function()
++      local text = statusline.component({
++        { path = "/tmp/x.sock", role = "client", connected_clients = 0 },
++      })
++      assert.is_not_nil(text:match("client"))
++    end)
++
++    it("summarizes multiple sessions on one line", function()
++      local text = statusline.component({
++        { path = "/tmp/a.sock", role = "router", connected_clients = 1 },
++        { path = "/tmp/b.sock", role = "client", connected_clients = 0 },
++      })
++      assert.is_not_nil(text:match("router"))
++      assert.is_not_nil(text:match("client"))
++    end)
++  end)
++
++  describe("lualine_spec", function()
++    it("produces a table whose first element is a callable returning component()'s output", function()
++      local spec = statusline.lualine_spec(function()
++        return { { path = "/tmp/x.sock", role = "router", connected_clients = 1 } }
++      end)
++      assert.are.equal("function", type(spec[1]))
++      local text = spec[1]()
++      assert.is_not_nil(text:match("router"))
++    end)
++
++    it("has a cond function that is false when there are no sessions", function()
++      local spec = statusline.lualine_spec(function()
++        return {}
++      end)
++      assert.is_false(spec.cond())
++    end)
++  end)
++end)

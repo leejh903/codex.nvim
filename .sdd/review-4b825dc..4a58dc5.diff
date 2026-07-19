@@ -1,0 +1,2454 @@
+# Review package: 4b825dc642cb6eb9a060e54bf8d69288fbee4904..4a58dc5ed15144c038a1a74b6caf09ebfab513f4
+
+## Commits
+4a58dc5 Update README with real installation and usage instructions
+9f2964e Add regression tests for the 3 multi-instance router/client bugs found in Task 10
+509c0d2 Add multi-instance manual verification probe; fix 3 real router/client bugs
+cb03a43 Add regression test for socket.lua's parent-directory creation fix
+c2cbaf0 Add single-instance manual verification probe; fix socket.lua to create parent dir before bind
+58eff37 Add statusline.lua: lualine component for router/client status
+bc103d2 Add init.lua: wire role/router/client together over real sockets
+5bf2a66 Add client.lua: workspaceRoot matching and ide-context response assembly
+7e5bf7e Fix router.lua: resolve in-flight pending discovery on client unregister
+b96e69e Add router.lua: client registry, discovery, request forwarding
+d06b23f Fix role.lua: report result via async callback, not synchronous return
+843ac39 Add role.lua: router/client acquisition with stale-socket failover
+7fc6603 Add socket.lua: framed Unix domain socket server/client
+4a9f018 Add context.lua: on-demand editor state snapshot
+3832a3c Add frame.lua: length-prefixed JSON framing
+
+## Files changed
+ .gitignore                             |   1 +
+ README.md                              |  71 ++++++++++
+ lua/codex-ide/client.lua               |  65 +++++++++
+ lua/codex-ide/context.lua              |  99 ++++++++++++++
+ lua/codex-ide/frame.lua                |  69 ++++++++++
+ lua/codex-ide/init.lua                 | 235 +++++++++++++++++++++++++++++++++
+ lua/codex-ide/role.lua                 |  87 ++++++++++++
+ lua/codex-ide/router.lua               | 220 ++++++++++++++++++++++++++++++
+ lua/codex-ide/socket.lua               | 170 ++++++++++++++++++++++++
+ lua/codex-ide/statusline.lua           |  39 ++++++
+ plugin/codex-ide.lua                   |   5 +
+ tests/client_spec.lua                  |  85 ++++++++++++
+ tests/context_spec.lua                 | 112 ++++++++++++++++
+ tests/frame_spec.lua                   |  85 ++++++++++++
+ tests/init_spec.lua                    | 196 +++++++++++++++++++++++++++
+ tests/manual/probe_multi_instance.lua  |  28 ++++
+ tests/manual/probe_single_instance.lua | 101 ++++++++++++++
+ tests/minimal_init.lua                 |  10 ++
+ tests/role_spec.lua                    | 188 ++++++++++++++++++++++++++
+ tests/router_spec.lua                  | 213 ++++++++++++++++++++++++++++++
+ tests/socket_spec.lua                  | 146 ++++++++++++++++++++
+ tests/statusline_spec.lua              |  52 ++++++++
+ 22 files changed, 2277 insertions(+)
+
+## Diff
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..e43b0f9
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1 @@
++.DS_Store
+diff --git a/README.md b/README.md
+new file mode 100644
+index 0000000..313006d
+--- /dev/null
++++ b/README.md
+@@ -0,0 +1,71 @@
++# codex-ide.nvim
++
++Neovim IDE context provider for the real Codex CLI IPC protocol
++(`~/.codex/ipc/ipc.sock` / `${TMPDIR}/codex-ipc/ipc-${uid}.sock`).
++
++Lets `/ide` inside a real `codex` TUI see the active file, cursor,
++selection, and open tabs from Neovim — the way claudecode.nvim does for
++Claude Code. Does not manage a terminal itself; pair it with a plugin that
++launches the real `codex` binary (built and tested against
++`ishiooon/codex.nvim`'s right-side terminal panel).
++
++## Why this exists
++
++No other Neovim `codex.nvim` plugin found (as of 2026-07) implements the
++protocol Codex's own `/ide` command actually speaks. See
++`docs/protocol-notes.md` for the wire protocol details and how they were
++confirmed against both the `openai/codex` Rust source and a
++reverse-engineered VS Code extension reference.
++
++## Install (lazy.nvim, local path)
++
++```lua
++{
++  dir = "~/projects/codex-ide.nvim",
++  name = "codex-ide.nvim",
++  lazy = false,
++  config = function()
++    require("codex-ide").setup()
++    require("codex-ide").start()
++  end,
++}
++```
++
++`start()` is called directly in `config`, so the IDE IPC provider comes up
++automatically at Neovim startup — it does not wait for a `codex` terminal
++to open. This avoids depending on any particular terminal plugin's buffer
++filetype/autocmd behavior (fragile and plugin-specific — `ishiooon/codex.nvim`,
++for example, only sets `buftype = "terminal"` on its panel, not a distinguishing
++`filetype`) and avoids a race where the real `codex` process could ask `/ide`
++before the router/client role has finished being acquired. Binding the two
++socket paths eagerly is cheap and harmless in sessions where a `codex`
++terminal is never opened, the same pattern claudecode.nvim uses for its
++WebSocket server.
++
++## Commands
++
++- `:CodexIdeStart` / `:CodexIdeStop` / `:CodexIdeStatus`
++
++## Multi-instance behavior
++
++The first Neovim instance to start becomes the router for a given socket
++path; every other instance connects as a client and only answers
++`ide-context` requests whose `workspaceRoot` matches its own buffers/cwd/LSP
++workspace folders. See `docs/specs/2026-07-19-codex-ide-nvim-design.md`
++in the dotfiles nvim config repo for the full design rationale.
++
++## Known limitations
++
++- v1 has no LSP/MCP diagnostics/references/workspace-symbol bridge.
++- **No automatic router failover.** If the Neovim instance acting as router
++  (the one that bound the socket first) crashes or is killed, surviving
++  client instances do not detect this and self-promote automatically —
++  `role.lua`'s stale-socket takeover only runs the next time `role.acquire`
++  is invoked, i.e. on the next `require("codex-ide").stop()` followed by
++  `require("codex-ide").start()`, not on socket disconnect. Verified
++  manually in Task 10: after killing the router process, a surviving client
++  instance kept reporting `role = "client"` indefinitely (new connection
++  attempts to the now-orphaned socket path failed outright), until
++  `stop()`/`start()` was called explicitly inside its process, at which
++  point it correctly took over as router. Automatic reconnect-on-disconnect
++  is tracked as a follow-up (v1.1).
+diff --git a/lua/codex-ide/client.lua b/lua/codex-ide/client.lua
+new file mode 100644
+index 0000000..5840ad8
+--- /dev/null
++++ b/lua/codex-ide/client.lua
+@@ -0,0 +1,65 @@
++---@brief Client-side protocol logic: workspaceRoot matching for discovery,
++---and assembling the ide-context response from context.lua's snapshot.
++local context = require("codex-ide.context")
++
++local M = {}
++
++local function is_inside(path, root)
++  return path == root or vim.startswith(path, root .. "/")
++end
++
++---@param workspace_root string
++---@param opts table { cwd, buffer_paths, lsp_workspace_folders } all optional
++---@return boolean
++function M.matches_workspace_root(workspace_root, opts)
++  opts = opts or {}
++
++  if opts.cwd and (is_inside(opts.cwd, workspace_root) or is_inside(workspace_root, opts.cwd)) then
++    return true
++  end
++
++  for _, path in ipairs(opts.buffer_paths or {}) do
++    if is_inside(path, workspace_root) then
++      return true
++    end
++  end
++
++  for _, folder in ipairs(opts.lsp_workspace_folders or {}) do
++    if is_inside(folder, workspace_root) then
++      return true
++    end
++  end
++
++  return false
++end
++
++---@param message table a `client-discovery-request` envelope
++---@param opts table workspace matching context, see matches_workspace_root
++---@return table client-discovery-response envelope
++function M.handle_discovery_request(message, opts)
++  local workspace_root = message.request and message.request.params and message.request.params.workspaceRoot
++  local can_handle = workspace_root ~= nil and M.matches_workspace_root(workspace_root, opts)
++
++  return {
++    type = "client-discovery-response",
++    requestId = message.requestId,
++    response = { canHandle = can_handle },
++  }
++end
++
++---@param message table an `ide-context` request envelope
++---@param workspace_root_for_snapshot string used to make context.snapshot's
++---paths relative
++---@return table response envelope wrapping context.snapshot's output
++function M.handle_ide_context_request(message, workspace_root_for_snapshot)
++  local snapshot = context.snapshot(workspace_root_for_snapshot)
++  return {
++    type = "response",
++    requestId = message.requestId,
++    resultType = "success",
++    method = "ide-context",
++    result = { ideContext = snapshot },
++  }
++end
++
++return M
+diff --git a/lua/codex-ide/context.lua b/lua/codex-ide/context.lua
+new file mode 100644
+index 0000000..a9d6dbc
+--- /dev/null
++++ b/lua/codex-ide/context.lua
+@@ -0,0 +1,99 @@
++---@brief Builds an on-demand snapshot of Neovim's current editor state in
++---the shape Codex's `ide-context` response expects. Pull-based: nothing in
++---this module tracks state continuously: it reads live buffer/window state
++---each time `snapshot()` is called.
++local M = {}
++
++local MAX_SELECTION_BYTES = 200000
++
++---@param path string absolute file path
++---@param workspace_root string|nil
++---@return string relative path if inside workspace_root, else path unchanged
++function M.relative_path(path, workspace_root)
++  if workspace_root and vim.startswith(path, workspace_root .. "/") then
++    return path:sub(#workspace_root + 2)
++  end
++  return path
++end
++
++---@param bufnr number
++---@return string|nil content, table|nil start_pos, table|nil end_pos
++function M.visual_selection(bufnr)
++  local start_mark = vim.api.nvim_buf_get_mark(bufnr, "<")
++  local end_mark = vim.api.nvim_buf_get_mark(bufnr, ">")
++  if start_mark[1] == 0 or end_mark[1] == 0 then
++    return nil, nil, nil
++  end
++
++  local start_line, start_col = start_mark[1] - 1, start_mark[2]
++  local end_line, end_col = end_mark[1] - 1, end_mark[2]
++
++  local ok, lines = pcall(vim.api.nvim_buf_get_text, bufnr, start_line, start_col, end_line, end_col + 1, {})
++  if not ok or not lines or #lines == 0 then
++    return nil, nil, nil
++  end
++
++  local content = table.concat(lines, "\n")
++  if #content > MAX_SELECTION_BYTES then
++    content = content:sub(1, MAX_SELECTION_BYTES)
++  end
++
++  return content, { line = start_line, character = start_col }, { line = end_line, character = end_col }
++end
++
++---@param workspace_root string|nil
++---@return table[] list of { label, path, fsPath } for every loaded, listed,
++---named buffer
++function M.open_tabs(workspace_root)
++  local tabs = {}
++  for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
++    if vim.api.nvim_buf_is_loaded(bufnr) and vim.bo[bufnr].buflisted then
++      local path = vim.api.nvim_buf_get_name(bufnr)
++      if path ~= "" then
++        table.insert(tabs, {
++          label = vim.fn.fnamemodify(path, ":t"),
++          path = M.relative_path(path, workspace_root),
++          fsPath = path,
++        })
++      end
++    end
++  end
++  return tabs
++end
++
++---@param workspace_root string|nil
++---@return table matching the spec's `ideContext` shape:
++---{ activeFile = {...} | vim.NIL, openTabs = {...} }
++function M.snapshot(workspace_root)
++  local bufnr = vim.api.nvim_get_current_buf()
++  local path = vim.api.nvim_buf_get_name(bufnr)
++
++  if path == "" then
++    return { activeFile = vim.NIL, openTabs = M.open_tabs(workspace_root) }
++  end
++
++  local cursor = vim.api.nvim_win_get_cursor(0)
++  local cursor_pos = { line = cursor[1] - 1, character = cursor[2] }
++
++  local selection_content, sel_start, sel_end = M.visual_selection(bufnr)
++  local start_pos = sel_start or cursor_pos
++  local end_pos = sel_end or cursor_pos
++
++  local active_file = {
++    label = vim.fn.fnamemodify(path, ":t"),
++    path = M.relative_path(path, workspace_root),
++    fsPath = path,
++    selection = {
++      start = start_pos,
++      ["end"] = end_pos,
++      anchor = start_pos,
++      active = end_pos,
++    },
++    activeSelectionContent = selection_content or "",
++    selections = {},
++  }
++
++  return { activeFile = active_file, openTabs = M.open_tabs(workspace_root) }
++end
++
++return M
+diff --git a/lua/codex-ide/frame.lua b/lua/codex-ide/frame.lua
+new file mode 100644
+index 0000000..b4479cc
+--- /dev/null
++++ b/lua/codex-ide/frame.lua
+@@ -0,0 +1,69 @@
++---@brief Length-prefixed JSON framing for the Codex IDE IPC socket.
++---Frame = uint32_le payload_byte_length ++ utf8_json_payload. Max 256 MiB.
++local M = {}
++
++local MAX_FRAME_BYTES = 256 * 1024 * 1024
++
++local function encode_u32le(n)
++  return string.char(
++    n % 256,
++    math.floor(n / 256) % 256,
++    math.floor(n / 65536) % 256,
++    math.floor(n / 16777216) % 256
++  )
++end
++
++local function decode_u32le(s, pos)
++  local b1, b2, b3, b4 = s:byte(pos, pos + 3)
++  return b1 + b2 * 256 + b3 * 65536 + b4 * 16777216
++end
++
++---@param message table
++---@return string bytes one complete frame, ready to write to the socket
++function M.encode(message)
++  local json = vim.json.encode(message)
++  if #json > MAX_FRAME_BYTES then
++    error("codex-ide.frame: payload exceeds max frame size (" .. #json .. " bytes)")
++  end
++  return encode_u32le(#json) .. json
++end
++
++---Incremental frame decoder. Feed it raw bytes as they arrive.
++---@param buffer string leftover bytes from a previous call ("" initially)
++---@param chunk string newly received bytes
++---@return table[] messages decoded tables found in this call, in arrival order
++---@return string remaining_buffer bytes not yet forming a complete frame
++function M.feed(buffer, chunk)
++  local data = buffer .. (chunk or "")
++  local messages = {}
++
++  while true do
++    if #data < 4 then
++      break
++    end
++
++    local len = decode_u32le(data, 1)
++    if len == 0 then
++      error("codex-ide.frame: zero-length frame")
++    end
++    if len > MAX_FRAME_BYTES then
++      error("codex-ide.frame: frame exceeds max size (" .. len .. " bytes)")
++    end
++
++    if #data < 4 + len then
++      break
++    end
++
++    local json = data:sub(5, 4 + len)
++    local ok, decoded = pcall(vim.json.decode, json)
++    if ok then
++      table.insert(messages, decoded)
++    end
++
++    data = data:sub(5 + len)
++  end
++
++  return messages, data
++end
++
++return M
+diff --git a/lua/codex-ide/init.lua b/lua/codex-ide/init.lua
+new file mode 100644
+index 0000000..a8a8aa2
+--- /dev/null
++++ b/lua/codex-ide/init.lua
+@@ -0,0 +1,235 @@
++---@brief Plugin entry point: wires role.lua, router.lua, and client.lua
++---together over real sockets on the two known Codex IDE IPC paths.
++local role = require("codex-ide.role")
++local router_module = require("codex-ide.router")
++local client = require("codex-ide.client")
++
++local M = {}
++
++local uv = vim.uv or vim.loop
++
++local function default_socket_paths()
++  local codex_home = os.getenv("CODEX_HOME") or vim.fn.expand("~/.codex")
++  local primary = codex_home .. "/ipc/ipc.sock"
++
++  local uid = uv.getuid and uv.getuid() or 0
++  local tmp_dir = (os.getenv("TMPDIR") or "/tmp"):gsub("/+$", "")
++  local legacy = tmp_dir .. "/codex-ipc/ipc-" .. tostring(uid) .. ".sock"
++
++  return { primary, legacy }
++end
++
++M.state = {
++  socket_paths = default_socket_paths(),
++  sessions = {}, -- path -> { role, handle, router_instance, loopback_id? }
++}
++
++---@param opts table|nil { socket_paths = string[] } overrides the default two paths
++function M.setup(opts)
++  opts = opts or {}
++  if opts.socket_paths then
++    M.state.socket_paths = opts.socket_paths
++  end
++
++  vim.api.nvim_create_user_command("CodexIdeStart", M.start, { desc = "Start the Codex IDE IPC provider" })
++  vim.api.nvim_create_user_command("CodexIdeStop", M.stop, { desc = "Stop the Codex IDE IPC provider" })
++  vim.api.nvim_create_user_command("CodexIdeStatus", function()
++    for _, entry in ipairs(M.status()) do
++      vim.notify(string.format("[codex-ide] %s: %s (%d client(s))", entry.path, entry.role, entry.connected_clients))
++    end
++  end, { desc = "Show Codex IDE IPC provider status" })
++end
++
++---Acquires a role on one socket path and wires router/client message
++---handling for it. Idempotent per path.
++local function start_session(path)
++  if M.state.sessions[path] then
++    return
++  end
++
++  local session = { path = path }
++  M.state.sessions[path] = session
++
++  local router_instance = router_module.new()
++  session.router_instance = router_instance
++
++  -- router.lua's Router:register() mints its own "nvim-N" id and hands it
++  -- back -- it does not accept an externally chosen id (see router.lua's
++  -- contract, exercised as-is by router_spec.lua). socket.lua separately
++  -- mints its own "conn-N" id per accepted connection, and on_message
++  -- below is invoked with *that* id. The two id spaces are unrelated, so
++  -- this map translates socket-level conn_id -> router-level conn_id for
++  -- every connection accepted while acting as router.
++  local router_conn_id_by_socket_conn_id = {}
++
++  local function workspace_ctx()
++    local buffer_paths = {}
++    for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
++      local name = vim.api.nvim_buf_get_name(bufnr)
++      if name ~= "" then
++        table.insert(buffer_paths, name)
++      end
++    end
++
++    local lsp_workspace_folders = {}
++    for _, lsp_client in ipairs(vim.lsp.get_clients()) do
++      for _, folder in ipairs(lsp_client.workspace_folders or {}) do
++        table.insert(lsp_workspace_folders, folder.name)
++      end
++    end
++
++    return { cwd = uv.cwd(), buffer_paths = buffer_paths, lsp_workspace_folders = lsp_workspace_folders }
++  end
++
++  local function handle_message_as_client(message, respond)
++    if message.type == "client-discovery-request" then
++      respond(client.handle_discovery_request(message, workspace_ctx()))
++    elseif message.type == "request" and message.method == "ide-context" then
++      respond(client.handle_ide_context_request(message, uv.cwd()))
++    end
++    -- Anything else (e.g. the router's "response" to our own initialize
++    -- request) needs no reply and no other handling -- we never use the
++    -- assigned clientId for anything, so it's fine to silently ignore.
++  end
++
++  -- `on_message` reads `session.role`/`session.handle` rather than closing
++  -- over a same-statement local, so it works correctly regardless of
++  -- whether the role settles synchronously (router) or asynchronously
++  -- (client) relative to when this callback might first fire -- see Task
++  -- 4's design note on why role.acquire itself is async.
++  role.acquire(path, {
++    on_message = function(conn_id, message)
++      if session.role == "router" then
++        local router_conn_id = router_conn_id_by_socket_conn_id[conn_id]
++        if router_conn_id then
++          router_instance:handle_message(router_conn_id, message, function(reply)
++            require("codex-ide.socket").send(session.handle, conn_id, reply)
++          end)
++        end
++        -- No router_conn_id means on_connect hasn't registered this
++        -- connection yet (or it already disconnected) -- drop the message
++        -- rather than erroring; a legitimate client always waits for the
++        -- connection to be established before sending, so on_connect will
++        -- have already run by the time any real message arrives.
++      elseif session.role == "client" then
++        handle_message_as_client(message, function(reply)
++          require("codex-ide.socket").send(session.handle, nil, reply)
++        end)
++      end
++      -- If session.role is still nil here, the role hasn't settled yet.
++      -- Per the real protocol, nothing arrives on a fresh connection before
++      -- the far end has something to say, and the client side never gets
++      -- anything before its own initialize round-trip completes (see
++      -- on_result below) -- so this branch is not expected to be reachable
++      -- in practice; verify under real load in Task 9.
++    end,
++    -- Register every real socket connection accepted while we're the
++    -- router, mirroring the loopback registration below. Without this, a
++    -- second real Neovim instance connecting as a client sends
++    -- `initialize` over the socket, and router.lua's _handle_initialize
++    -- silently no-ops (`if self.clients[conn_id] then ... end` with no
++    -- else) because conn_id was never registered -- the connecting
++    -- instance gets a success response and never notices, but the router's
++    -- registry never learns about it, so it's permanently excluded from
++    -- `_registered_clients()` and therefore from every future discovery
++    -- broadcast. Confirmed in Task 10: two real Neovim instances, A as
++    -- router and B as client, reproduced this exactly -- routing an
++    -- ide-context request scoped to B's own workspaceRoot always returned
++    -- `no-client-found`, while the same request scoped to A's (the
++    -- router's loopback) workspaceRoot succeeded, because only the
++    -- loopback path ever called router_instance:register(). No unit test
++    -- caught this: router_spec.lua always calls router:register() itself
++    -- before simulating messages, and init_spec.lua only ever exercises
++    -- the router's own loopback client, never a second real connection.
++    -- `on_connect` is only invoked for the router's socket.listen (per
++    -- socket.lua's contract; socket.connect never receives a conn_id at
++    -- all), so `session.role == "router"` here is not a race -- it's set
++    -- synchronously before role.acquire's own bind succeeds and on_result
++    -- fires, and on_connect can't fire before that for a listen handle.
++    on_connect = function(conn_id)
++      if session.role == "router" then
++        local router_conn_id = router_instance:register(function(message)
++          require("codex-ide.socket").send(session.handle, conn_id, message)
++        end)
++        router_conn_id_by_socket_conn_id[conn_id] = router_conn_id
++      end
++    end,
++    on_disconnect = function(conn_id)
++      if session.role == "router" then
++        local router_conn_id = router_conn_id_by_socket_conn_id[conn_id]
++        if router_conn_id then
++          router_conn_id_by_socket_conn_id[conn_id] = nil
++          router_instance:unregister(router_conn_id)
++        end
++      end
++    end,
++  }, nil, function(acquired_role, handle)
++    session.role = acquired_role
++    session.handle = handle
++
++    if acquired_role == "router" then
++      -- Register the router's own Neovim instance as an implicit client so
++      -- a single-instance setup (no other Neovim connected) still answers.
++      -- NOTE: `loopback_id` must be forward-declared before register() is
++      -- called -- same Lua local-scope-in-initializer gotcha as Task 3's
++      -- Test 1 (see that task's fix note). A closure defined inside the
++      -- initializer of `local loopback_id = ...` that references
++      -- `loopback_id` would otherwise capture the pre-existing (nil/global)
++      -- binding, not the local being declared, even though the callback
++      -- only fires later.
++      local loopback_id
++      loopback_id = router_instance:register(function(message)
++        handle_message_as_client(message, function(reply)
++          router_instance:handle_message(loopback_id, reply, function() end)
++        end)
++      end)
++      router_instance:handle_message(loopback_id, {
++        type = "request", requestId = "loopback-init", method = "initialize", params = { clientType = "neovim" },
++      }, function() end)
++      session.loopback_id = loopback_id
++    else
++      -- Client role: announce ourselves to the real router over the socket
++      -- so it registers us and includes us in future discovery broadcasts.
++      -- We never use the router's response (the assigned clientId), so no
++      -- requestId bookkeeping is needed beyond a unique-enough string.
++      require("codex-ide.socket").send(handle, nil, {
++        type = "request",
++        requestId = "init-" .. path,
++        method = "initialize",
++        params = { clientType = "neovim" },
++      })
++    end
++  end)
++end
++
++function M.start()
++  for _, path in ipairs(M.state.socket_paths) do
++    start_session(path)
++  end
++end
++
++function M.stop()
++  for path, session in pairs(M.state.sessions) do
++    if session.handle then
++      require("codex-ide.socket").close(session.handle)
++    end
++    M.state.sessions[path] = nil
++  end
++end
++
++---@return table[] one entry per active session: { path, role, connected_clients }
++function M.status()
++  local result = {}
++  for path, session in pairs(M.state.sessions) do
++    local count = 0
++    if session.role == "router" and session.handle and session.handle.conns then
++      for _ in pairs(session.handle.conns) do
++        count = count + 1
++      end
++    end
++    table.insert(result, { path = path, role = session.role, connected_clients = count })
++  end
++  return result
++end
++
++return M
+diff --git a/lua/codex-ide/role.lua b/lua/codex-ide/role.lua
+new file mode 100644
+index 0000000..f757c6d
+--- /dev/null
++++ b/lua/codex-ide/role.lua
+@@ -0,0 +1,87 @@
++---@brief Decides whether this Neovim instance is the router (bound the
++---socket first) or a client (connects to an existing router), with
++---failover: if connecting to an existing socket path fails outright (a
++---stale file left by a crashed former router), delete it and take over as
++---router. Reports its result via `on_result` rather than a return value
++---because socket.connect's real implementation only settles
++---asynchronously -- see the design note above Step 1.
++local M = {}
++
++---@param path string socket path to acquire a role on
++---@param callbacks table { on_message, on_connect, on_disconnect } forwarded
++---to socket.listen/socket.connect
++---@param deps table|nil { socket = <socket module>, delete_file = fun(path) }
++---@param on_result fun(role: "router"|"client", handle: table) called
++---exactly once with the settled role and handle
++function M.acquire(path, callbacks, deps, on_result)
++  deps = deps or {}
++  local socket = deps.socket or require("codex-ide.socket")
++  local delete_file = deps.delete_file or function(p)
++    vim.fn.delete(p)
++  end
++
++  local server_handle, listen_err = socket.listen(path, callbacks.on_message, callbacks.on_connect, callbacks.on_disconnect)
++  if server_handle then
++    on_result("router", server_handle)
++    return
++  end
++
++  -- Bind failed (most likely EADDRINUSE): try connecting as a client. The
++  -- real outcome is only known once socket.connect's callback fires
++  -- (asynchronously), so `settled` guards against double-handling and
++  -- `client_handle` is read only after socket.connect has assigned it.
++  local settled = false
++  local client_handle
++
++  -- socket.listen's reader invokes on_message(conn_id, message) (there can
++  -- be many connections on a server handle) but socket.connect's reader
++  -- invokes on_message(message) (a client handle only ever has the one
++  -- connection to the router, so there's no conn_id to report). callbacks.on_message
++  -- is written to the 2-arg (conn_id, message) shape shared with the router
++  -- path -- see init.lua's on_message, which ignores conn_id whenever
++  -- session.role == "client" -- so adapt the 1-arg client callback to that
++  -- shape here rather than forcing every caller to branch on which socket
++  -- role it ended up with. Confirmed missing in Task 10: two real Neovim
++  -- instances reproduced `attempt to index local 'message' (a nil value)`
++  -- in init.lua's handle_message_as_client, because the client-role branch
++  -- was receiving the real message table in the `conn_id` parameter slot
++  -- and nil in `message`. No existing unit test caught this: role_spec.lua's
++  -- fake socket.connect never invokes on_message at all, and init_spec.lua's
++  -- client-role test never delivers an inbound message to the client.
++  local function client_on_message(message)
++    callbacks.on_message(nil, message)
++  end
++
++  local wrapped_on_connect = function()
++    if settled then
++      return
++    end
++    settled = true
++    if callbacks.on_connect then
++      callbacks.on_connect()
++    end
++    on_result("client", client_handle)
++  end
++
++  local wrapped_on_disconnect = function()
++    if settled then
++      if callbacks.on_disconnect then
++        callbacks.on_disconnect()
++      end
++      return
++    end
++    settled = true
++
++    -- Stale socket file: nothing was listening. Clean up and take over.
++    delete_file(path)
++    local retry_handle, retry_err = socket.listen(path, callbacks.on_message, callbacks.on_connect, callbacks.on_disconnect)
++    if not retry_handle then
++      error("codex-ide.role: failed to become router after clearing stale socket at " .. path .. ": " .. tostring(retry_err))
++    end
++    on_result("router", retry_handle)
++  end
++
++  client_handle = socket.connect(path, client_on_message, wrapped_on_connect, wrapped_on_disconnect)
++end
++
++return M
+diff --git a/lua/codex-ide/router.lua b/lua/codex-ide/router.lua
+new file mode 100644
+index 0000000..31141d4
+--- /dev/null
++++ b/lua/codex-ide/router.lua
+@@ -0,0 +1,220 @@
++---@brief In-process router logic: client registry, discovery
++---broadcast/collection, request forwarding. No socket/frame dependency —
++---operates on parsed message tables via injected `send`/`respond`
++---callbacks so it's testable without real I/O.
++local M = {}
++local Router = {}
++Router.__index = Router
++
++local function new_uuid()
++  return string.format(
++    "%08x-%04x-%04x-%04x-%012x",
++    math.random(0, 0xffffffff),
++    math.random(0, 0xffff),
++    math.random(0, 0xffff),
++    math.random(0, 0xffff),
++    math.random(0, 0xffffffffffff)
++  )
++end
++
++function M.new()
++  local next_id = 1
++  return setmetatable({
++    clients = {}, -- conn_id -> { send = fun(message), initialized = bool }
++    pending = {}, -- discovery_request_id -> { external_respond, original, awaiting = {conn_id=true,...}, forwarded_request_id }
++    next_client_num = function()
++      local n = next_id
++      next_id = next_id + 1
++      return n
++    end,
++  }, Router)
++end
++
++---@param send fun(message: table)
++---@return string conn_id
++function Router:register(send)
++  local conn_id = "nvim-" .. self.next_client_num()
++  self.clients[conn_id] = { send = send, initialized = false }
++  return conn_id
++end
++
++function Router:unregister(conn_id)
++  self.clients[conn_id] = nil
++
++  -- Resolve any in-flight pending request that can no longer complete
++  -- because the disconnecting client was the one we were waiting on —
++  -- either still in the discovery-broadcast phase, or already the sole
++  -- target the real request was forwarded to. Snapshot the keys first
++  -- since we mutate self.pending while iterating.
++  local keys = {}
++  for key in pairs(self.pending) do
++    table.insert(keys, key)
++  end
++
++  for _, key in ipairs(keys) do
++    local pending = self.pending[key]
++    if pending then
++      local should_resolve = false
++
++      if pending.forwarded_to == conn_id then
++        should_resolve = true
++      elseif pending.awaiting and pending.awaiting[conn_id] then
++        pending.awaiting[conn_id] = nil
++        if next(pending.awaiting) == nil then
++          should_resolve = true
++        end
++      end
++
++      if should_resolve then
++        self.pending[key] = nil
++        pending.respond({
++          type = "response",
++          requestId = pending.original.requestId,
++          resultType = "error",
++          error = "no-client-found",
++        })
++      end
++    end
++  end
++end
++
++function Router:_handle_initialize(conn_id, message, respond)
++  if self.clients[conn_id] then
++    self.clients[conn_id].initialized = true
++  end
++  respond({
++    type = "response",
++    requestId = message.requestId,
++    resultType = "success",
++    method = "initialize",
++    handledByClientId = conn_id,
++    result = { clientId = conn_id },
++  })
++end
++
++function Router:_registered_clients()
++  local list = {}
++  for conn_id, client in pairs(self.clients) do
++    if client.initialized then
++      table.insert(list, conn_id)
++    end
++  end
++  return list
++end
++
++function Router:_handle_incoming_request(conn_id, message, respond)
++  local targets = self:_registered_clients()
++
++  if #targets == 0 then
++    respond({
++      type = "response",
++      requestId = message.requestId,
++      resultType = "error",
++      error = "no-client-found",
++    })
++    return
++  end
++
++  -- Populate `awaiting` for every target *before* sending to any of them.
++  -- The loopback client (the router's own Neovim instance, registered in
++  -- init.lua) answers `.send()` synchronously -- it's a same-process
++  -- function call, not a real round trip over a socket -- so if `awaiting`
++  -- were built up one target at a time interleaved with each send (as a
++  -- single combined loop), the loopback's synchronous response arrives and
++  -- calls _handle_discovery_response *before* the loop has added the next
++  -- target to `awaiting`. With only the loopback (itself already removed)
++  -- in `awaiting`, `next(pending.awaiting) == nil` looks true prematurely,
++  -- so the pending request resolves as `no-client-found` and self.pending
++  -- is deleted -- then the loop's next iteration crashes trying to index
++  -- the now-nil pending entry, and every other real target (e.g. a second
++  -- Neovim instance connected over the actual socket) never even receives
++  -- the discovery broadcast. Confirmed in Task 10 with two real Neovim
++  -- processes: A (router, with its own loopback client) and B (a real
++  -- socket-connected client) -- a request whose workspaceRoot only B could
++  -- answer crashed here with "attempt to index a nil value" as soon as the
++  -- loopback (whose own cwd didn't match) was iterated before B, and B
++  -- never received the client-discovery-request at all. router_spec.lua
++  -- never caught this because its fake `send` functions only record
++  -- messages -- none of them synchronously calls back into the router the
++  -- way the real loopback client does.
++  local discovery_request_id = new_uuid()
++  local awaiting = {}
++  for _, target_id in ipairs(targets) do
++    awaiting[target_id] = true
++  end
++  self.pending[discovery_request_id] = {
++    respond = respond,
++    original = message,
++    awaiting = awaiting,
++  }
++
++  for _, target_id in ipairs(targets) do
++    self.clients[target_id].send({
++      type = "client-discovery-request",
++      requestId = discovery_request_id,
++      request = message,
++    })
++  end
++end
++
++function Router:_handle_discovery_response(conn_id, message)
++  local pending = self.pending[message.requestId]
++  if not pending then
++    return
++  end
++  pending.awaiting[conn_id] = nil
++
++  if message.response and message.response.canHandle then
++    -- Forward the real request to this client, remember how to relay its answer.
++    local forward_id = new_uuid()
++    pending.forwarded_request_id = forward_id
++    pending.forwarded_to = conn_id
++    self.pending[forward_id] = pending
++    self.pending[message.requestId] = nil
++
++    local forwarded = vim.deepcopy(pending.original)
++    forwarded.requestId = forward_id
++    self.clients[conn_id].send(forwarded)
++    return
++  end
++
++  if next(pending.awaiting) == nil then
++    -- Nobody could handle it.
++    pending.respond({
++      type = "response",
++      requestId = pending.original.requestId,
++      resultType = "error",
++      error = "no-client-found",
++    })
++    self.pending[message.requestId] = nil
++  end
++end
++
++function Router:_handle_forwarded_response(conn_id, message)
++  local pending = self.pending[message.requestId]
++  if not pending then
++    return
++  end
++  self.pending[message.requestId] = nil
++
++  local reply = vim.deepcopy(message)
++  reply.requestId = pending.original.requestId
++  pending.respond(reply)
++end
++
++---@param conn_id string
++---@param message table parsed protocol message
++---@param respond fun(message: table) how to reply to whoever sent `message`
++function Router:handle_message(conn_id, message, respond)
++  if message.type == "request" and message.method == "initialize" then
++    self:_handle_initialize(conn_id, message, respond)
++  elseif message.type == "request" then
++    self:_handle_incoming_request(conn_id, message, respond)
++  elseif message.type == "client-discovery-response" then
++    self:_handle_discovery_response(conn_id, message)
++  elseif message.type == "response" then
++    self:_handle_forwarded_response(conn_id, message)
++  end
++end
++
++return M
+diff --git a/lua/codex-ide/socket.lua b/lua/codex-ide/socket.lua
+new file mode 100644
+index 0000000..b1dc9c1
+--- /dev/null
++++ b/lua/codex-ide/socket.lua
+@@ -0,0 +1,170 @@
++---@brief Thin wrapper over vim.uv Unix domain sockets, framing every
++---message through codex-ide.frame. One module handles both the "server"
++---(listening) and "client" (connecting) roles since both just read/write
++---framed JSON once a pipe is open.
++local uv = vim.uv or vim.loop
++local frame = require("codex-ide.frame")
++
++local M = {}
++
++local next_conn_id = 1
++local function new_conn_id()
++  local id = "conn-" .. tostring(next_conn_id)
++  next_conn_id = next_conn_id + 1
++  return id
++end
++
++local function attach_reader(pipe, buffer_state, on_message, on_disconnect)
++  pipe:read_start(function(err, chunk)
++    if err then
++      return
++    end
++    if not chunk then
++      if on_disconnect then
++        vim.schedule(on_disconnect)
++      end
++      return
++    end
++    local messages
++    messages, buffer_state.data = frame.feed(buffer_state.data, chunk)
++    for _, message in ipairs(messages) do
++      vim.schedule(function()
++        on_message(message)
++      end)
++    end
++  end)
++end
++
++---Ensures the socket's parent directory exists with mode 0700 before
++---bind(2). The real Codex TUI (the IPC client) never creates this
++---directory itself -- see openai/codex's
++---`tui/src/ide_context/ipc.rs::validate_unix_socket_path`, which requires
++---the parent to already exist, be owned by the current user, and not be
++---group/world-writable (`mode & 0o022 == 0`), and errors out otherwise
++---without ever attempting to create it. Whichever side binds the socket
++---(the "router"/IDE-extension role, i.e. us) is the side responsible for
++---creating it. Confirmed empirically in Task 9: with neither
++---`~/.codex/ipc/` nor `$TMPDIR/codex-ipc/` pre-existing, `uv.new_pipe():bind()`
++---fails with EACCES (libuv's mapping for a missing parent directory on
++---macOS), role.lua's stale-socket-cleanup retry hits the same failure, and
++---codex-ide.nvim silently never binds either path -- so the real `codex`
++---client has nothing to connect to and reports its generic
++---"IDE context could not be enabled" error.
++---@param path string
++local function ensure_parent_dir(path)
++  local parent = vim.fn.fnamemodify(path, ":h")
++  if vim.fn.isdirectory(parent) == 0 then
++    vim.fn.mkdir(parent, "p", "0700")
++  end
++end
++
++---@param path string socket path to bind and listen on
++---@param on_message fun(conn_id: string, message: table)
++---@param on_connect fun(conn_id: string)|nil
++---@param on_disconnect fun(conn_id: string)|nil
++---@return table|nil server_handle
++---@return string|nil err
++function M.listen(path, on_message, on_connect, on_disconnect)
++  ensure_parent_dir(path)
++
++  local server = uv.new_pipe(false)
++  local bind_ok, bind_err = server:bind(path)
++  if not bind_ok then
++    server:close()
++    return nil, tostring(bind_err)
++  end
++
++  local handle = { kind = "server", pipe = server, path = path, conns = {} }
++
++  local listen_ok, listen_err = server:listen(128, function(err)
++    if err then
++      return
++    end
++    local client_pipe = uv.new_pipe(false)
++    server:accept(client_pipe)
++
++    local conn_id = new_conn_id()
++    handle.conns[conn_id] = { pipe = client_pipe, buffer = { data = "" } }
++
++    attach_reader(client_pipe, handle.conns[conn_id].buffer, function(message)
++      on_message(conn_id, message)
++    end, function()
++      handle.conns[conn_id] = nil
++      if on_disconnect then
++        on_disconnect(conn_id)
++      end
++    end)
++
++    if on_connect then
++      vim.schedule(function()
++        on_connect(conn_id)
++      end)
++    end
++  end)
++
++  if not listen_ok then
++    server:close()
++    return nil, tostring(listen_err)
++  end
++
++  return handle, nil
++end
++
++---@param path string socket path to connect to
++---@param on_message fun(message: table)
++---@param on_connect fun()|nil
++---@param on_disconnect fun()|nil called on either disconnect or connect failure
++---@return table|nil client_handle
++---@return string|nil err only set for *synchronous* failures; async connect
++---failures are reported via on_disconnect since vim.uv connects
++---asynchronously
++function M.connect(path, on_message, on_connect, on_disconnect)
++  local pipe = uv.new_pipe(false)
++  local handle = { kind = "client", pipe = pipe, path = path, buffer = { data = "" } }
++
++  pipe:connect(path, function(err)
++    if err then
++      if on_disconnect then
++        vim.schedule(on_disconnect)
++      end
++      return
++    end
++
++    attach_reader(pipe, handle.buffer, on_message, on_disconnect)
++
++    if on_connect then
++      vim.schedule(on_connect)
++    end
++  end)
++
++  return handle, nil
++end
++
++---@param handle table returned by M.listen or M.connect
++---@param conn_id string|nil required for a server handle, ignored for a client handle
++---@param message table
++function M.send(handle, conn_id, message)
++  local bytes = frame.encode(message)
++  if handle.kind == "server" then
++    local conn = handle.conns[conn_id]
++    if conn then
++      conn.pipe:write(bytes)
++    end
++  else
++    handle.pipe:write(bytes)
++  end
++end
++
++---@param handle table returned by M.listen or M.connect
++function M.close(handle)
++  if handle.kind == "server" then
++    for _, conn in pairs(handle.conns) do
++      conn.pipe:close()
++    end
++    handle.pipe:close()
++  else
++    handle.pipe:close()
++  end
++end
++
++return M
+diff --git a/lua/codex-ide/statusline.lua b/lua/codex-ide/statusline.lua
+new file mode 100644
+index 0000000..5a013c6
+--- /dev/null
++++ b/lua/codex-ide/statusline.lua
+@@ -0,0 +1,39 @@
++---@brief lualine component summarizing this Neovim instance's role
++---(router/client) and connected-client count for each active Codex IDE IPC
++---socket session. Purely a formatter: callers pass status data in rather
++---than this module reaching into codex-ide.init itself, so it stays
++---trivially testable.
++local M = {}
++
++---@param status_entries table[] shape matches codex-ide.init's M.status()
++---@return string
++function M.component(status_entries)
++  if #status_entries == 0 then
++    return ""
++  end
++
++  local parts = {}
++  for _, entry in ipairs(status_entries) do
++    if entry.role == "router" then
++      table.insert(parts, string.format("codex-ide:router(%d)", entry.connected_clients))
++    else
++      table.insert(parts, "codex-ide:client")
++    end
++  end
++  return table.concat(parts, " ")
++end
++
++---@param status_fn fun(): table[] typically codex-ide's M.status
++---@return table lualine component spec: { function, cond = function }
++function M.lualine_spec(status_fn)
++  return {
++    function()
++      return M.component(status_fn())
++    end,
++    cond = function()
++      return #status_fn() > 0
++    end,
++  }
++end
++
++return M
+diff --git a/plugin/codex-ide.lua b/plugin/codex-ide.lua
+new file mode 100644
+index 0000000..7cd4d16
+--- /dev/null
++++ b/plugin/codex-ide.lua
+@@ -0,0 +1,5 @@
++-- plugin/codex-ide.lua
++if vim.g.loaded_codex_ide then
++  return
++end
++vim.g.loaded_codex_ide = true
+diff --git a/tests/client_spec.lua b/tests/client_spec.lua
+new file mode 100644
+index 0000000..960f9d9
+--- /dev/null
++++ b/tests/client_spec.lua
+@@ -0,0 +1,85 @@
++-- tests/client_spec.lua
++local client = require("codex-ide.client")
++
++describe("codex-ide.client", function()
++  describe("matches_workspace_root", function()
++    it("matches when workspace_root equals cwd", function()
++      assert.is_true(client.matches_workspace_root("/home/me/project", { cwd = "/home/me/project" }))
++    end)
++
++    it("matches when cwd is inside workspace_root", function()
++      assert.is_true(client.matches_workspace_root("/home/me/project", { cwd = "/home/me/project/sub" }))
++    end)
++
++    it("matches when a buffer path is inside workspace_root", function()
++      assert.is_true(client.matches_workspace_root("/home/me/project", {
++        cwd = "/somewhere/else",
++        buffer_paths = { "/home/me/project/src/a.lua" },
++      }))
++    end)
++
++    it("matches when an LSP workspace folder is inside workspace_root", function()
++      assert.is_true(client.matches_workspace_root("/home/me/project", {
++        cwd = "/somewhere/else",
++        lsp_workspace_folders = { "/home/me/project" },
++      }))
++    end)
++
++    it("does not match unrelated paths", function()
++      assert.is_false(client.matches_workspace_root("/home/me/project", {
++        cwd = "/somewhere/else",
++        buffer_paths = { "/another/place/x.lua" },
++        lsp_workspace_folders = { "/yet/another" },
++      }))
++    end)
++  end)
++
++  describe("handle_discovery_request", function()
++    it("answers canHandle true when the workspaceRoot matches", function()
++      local message = {
++        type = "client-discovery-request",
++        requestId = "disc-1",
++        request = { method = "ide-context", params = { workspaceRoot = "/home/me/project" } },
++      }
++      local response = client.handle_discovery_request(message, { cwd = "/home/me/project" })
++      assert.are.equal("client-discovery-response", response.type)
++      assert.are.equal("disc-1", response.requestId)
++      assert.is_true(response.response.canHandle)
++    end)
++
++    it("answers canHandle false when the workspaceRoot does not match", function()
++      local message = {
++        type = "client-discovery-request",
++        requestId = "disc-2",
++        request = { method = "ide-context", params = { workspaceRoot = "/other/project" } },
++      }
++      local response = client.handle_discovery_request(message, { cwd = "/home/me/project" })
++      assert.is_false(response.response.canHandle)
++    end)
++  end)
++
++  describe("handle_ide_context_request", function()
++    it("wraps context.snapshot in the protocol response shape", function()
++      local bufnr = vim.api.nvim_create_buf(false, true)
++      vim.api.nvim_buf_set_name(bufnr, "/home/me/project/a.lua")
++      vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "hello" })
++      vim.api.nvim_set_current_buf(bufnr)
++
++      local message = {
++        type = "request",
++        requestId = "req-99",
++        method = "ide-context",
++        params = { workspaceRoot = "/home/me/project" },
++      }
++      local response = client.handle_ide_context_request(message, "/home/me/project")
++
++      assert.are.equal("response", response.type)
++      assert.are.equal("req-99", response.requestId)
++      assert.are.equal("success", response.resultType)
++      assert.are.equal("ide-context", response.method)
++      assert.are.equal("/home/me/project/a.lua", response.result.ideContext.activeFile.fsPath)
++
++      vim.api.nvim_buf_delete(bufnr, { force = true })
++    end)
++  end)
++end)
+diff --git a/tests/context_spec.lua b/tests/context_spec.lua
+new file mode 100644
+index 0000000..37a44b4
+--- /dev/null
++++ b/tests/context_spec.lua
+@@ -0,0 +1,112 @@
++-- tests/context_spec.lua
++local context = require("codex-ide.context")
++
++describe("codex-ide.context", function()
++  local bufnr
++
++  before_each(function()
++    bufnr = vim.api.nvim_create_buf(false, true)
++    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, {
++      "line one",
++      "line two",
++      "line three",
++    })
++  end)
++
++  after_each(function()
++    if vim.api.nvim_buf_is_valid(bufnr) then
++      vim.api.nvim_buf_delete(bufnr, { force = true })
++    end
++  end)
++
++  describe("relative_path", function()
++    it("strips the workspace root prefix", function()
++      local result = context.relative_path("/home/me/project/src/init.lua", "/home/me/project")
++      assert.are.equal("src/init.lua", result)
++    end)
++
++    it("returns the path unchanged when it is not under the workspace root", function()
++      local result = context.relative_path("/other/place/init.lua", "/home/me/project")
++      assert.are.equal("/other/place/init.lua", result)
++    end)
++
++    it("returns the path unchanged when workspace_root is nil", function()
++      local result = context.relative_path("/home/me/project/init.lua", nil)
++      assert.are.equal("/home/me/project/init.lua", result)
++    end)
++  end)
++
++  describe("visual_selection", function()
++    it("returns nil when no visual marks are set on the buffer", function()
++      local content, start_pos, end_pos = context.visual_selection(bufnr)
++      assert.is_nil(content)
++      assert.is_nil(start_pos)
++      assert.is_nil(end_pos)
++    end)
++
++    it("extracts text between the '< and '> marks, zero-based", function()
++      -- select "one" on line 1 through "two" on line 2 (1-indexed marks, 0-indexed cols)
++      vim.api.nvim_buf_set_mark(bufnr, "<", 1, 5, {})
++      vim.api.nvim_buf_set_mark(bufnr, ">", 2, 7, {})
++
++      local content, start_pos, end_pos = context.visual_selection(bufnr)
++      assert.are.equal("one\nline two", content)
++      assert.are.same({ line = 0, character = 5 }, start_pos)
++      assert.are.same({ line = 1, character = 7 }, end_pos)
++    end)
++
++    it("truncates selections longer than 200000 bytes", function()
++      local long_line = string.rep("x", 300000)
++      vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { long_line })
++      vim.api.nvim_buf_set_mark(bufnr, "<", 1, 0, {})
++      vim.api.nvim_buf_set_mark(bufnr, ">", 1, 299999, {})
++
++      local content = context.visual_selection(bufnr)
++      assert.are.equal(200000, #content)
++    end)
++  end)
++
++  describe("open_tabs", function()
++    it("lists only loaded, listed buffers with a real file path", function()
++      vim.api.nvim_buf_set_name(bufnr, "/private/tmp/codex-ide-test-buf.lua")
++      vim.bo[bufnr].buflisted = true
++
++      local scratch = vim.api.nvim_create_buf(false, true) -- unnamed, should be excluded
++      vim.bo[scratch].buflisted = true
++
++      local tabs = context.open_tabs("/private/tmp")
++      local found = false
++      for _, tab in ipairs(tabs) do
++        if tab.fsPath == "/private/tmp/codex-ide-test-buf.lua" then
++          found = true
++          assert.are.equal("codex-ide-test-buf.lua", tab.label)
++          assert.are.equal("codex-ide-test-buf.lua", tab.path)
++        end
++      end
++      assert.is_true(found)
++
++      vim.api.nvim_buf_delete(scratch, { force = true })
++    end)
++  end)
++
++  describe("snapshot", function()
++    it("reports activeFile as vim.NIL when the current buffer is unnamed", function()
++      vim.api.nvim_set_current_buf(bufnr) -- bufnr is unnamed scratch buffer here
++      local snap = context.snapshot("/private/tmp")
++      assert.are.equal(vim.NIL, snap.activeFile)
++    end)
++
++    it("reports activeFile with cursor position when there is no visual selection", function()
++      vim.api.nvim_buf_set_name(bufnr, "/private/tmp/codex-ide-snapshot-test.lua")
++      vim.api.nvim_set_current_buf(bufnr)
++      vim.api.nvim_win_set_cursor(0, { 2, 3 }) -- line 2 (1-indexed), col 3 (0-indexed)
++
++      local snap = context.snapshot("/private/tmp")
++      assert.are.equal("codex-ide-snapshot-test.lua", snap.activeFile.label)
++      assert.are.equal("/private/tmp/codex-ide-snapshot-test.lua", snap.activeFile.fsPath)
++      assert.are.same({ line = 1, character = 3 }, snap.activeFile.selection.start)
++      assert.are.same({ line = 1, character = 3 }, snap.activeFile.selection["end"])
++      assert.are.equal("", snap.activeFile.activeSelectionContent)
++    end)
++  end)
++end)
+diff --git a/tests/frame_spec.lua b/tests/frame_spec.lua
+new file mode 100644
+index 0000000..a058206
+--- /dev/null
++++ b/tests/frame_spec.lua
+@@ -0,0 +1,85 @@
++-- tests/frame_spec.lua
++local frame = require("codex-ide.frame")
++
++describe("codex-ide.frame", function()
++  describe("encode", function()
++    it("prefixes the JSON payload with a 4-byte little-endian length", function()
++      local encoded = frame.encode({ hello = "world" })
++      local json = vim.json.encode({ hello = "world" })
++      local len = #json
++      local expected_prefix = string.char(
++        len % 256,
++        math.floor(len / 256) % 256,
++        math.floor(len / 65536) % 256,
++        math.floor(len / 16777216) % 256
++      )
++      assert.are.equal(expected_prefix, encoded:sub(1, 4))
++      assert.are.equal(json, encoded:sub(5))
++    end)
++  end)
++
++  describe("feed", function()
++    it("decodes a single complete frame delivered in one chunk", function()
++      local encoded = frame.encode({ type = "request", method = "ide-context" })
++      local messages, remaining = frame.feed("", encoded)
++      assert.are.equal(1, #messages)
++      assert.are.equal("request", messages[1].type)
++      assert.are.equal("ide-context", messages[1].method)
++      assert.are.equal("", remaining)
++    end)
++
++    it("decodes two frames delivered in one chunk", function()
++      local a = frame.encode({ n = 1 })
++      local b = frame.encode({ n = 2 })
++      local messages, remaining = frame.feed("", a .. b)
++      assert.are.equal(2, #messages)
++      assert.are.equal(1, messages[1].n)
++      assert.are.equal(2, messages[2].n)
++      assert.are.equal("", remaining)
++    end)
++
++    it("buffers a frame split across two chunks", function()
++      local encoded = frame.encode({ n = 42 })
++      local first_chunk = encoded:sub(1, 6)
++      local second_chunk = encoded:sub(7)
++
++      local messages1, remaining1 = frame.feed("", first_chunk)
++      assert.are.equal(0, #messages1)
++
++      local messages2, remaining2 = frame.feed(remaining1, second_chunk)
++      assert.are.equal(1, #messages2)
++      assert.are.equal(42, messages2[1].n)
++      assert.are.equal("", remaining2)
++    end)
++
++    it("leaves a trailing partial frame in the returned buffer", function()
++      local a = frame.encode({ n = 1 })
++      local b = frame.encode({ n = 2 })
++      local partial_b = b:sub(1, 3)
++
++      local messages, remaining = frame.feed("", a .. partial_b)
++      assert.are.equal(1, #messages)
++      assert.are.equal(1, messages[1].n)
++      assert.are.equal(partial_b, remaining)
++    end)
++
++    it("raises on a zero-length frame", function()
++      local zero_len_frame = string.char(0, 0, 0, 0)
++      assert.has_error(function()
++        frame.feed("", zero_len_frame)
++      end)
++    end)
++
++    it("skips an unparseable frame instead of crashing", function()
++      local bad_json = "not json"
++      local len = #bad_json
++      local bad_frame = string.char(len % 256, math.floor(len / 256) % 256, 0, 0) .. bad_json
++      local good_frame = frame.encode({ ok = true })
++
++      local messages, remaining = frame.feed("", bad_frame .. good_frame)
++      assert.are.equal(1, #messages)
++      assert.is_true(messages[1].ok)
++      assert.are.equal("", remaining)
++    end)
++  end)
++end)
+diff --git a/tests/init_spec.lua b/tests/init_spec.lua
+new file mode 100644
+index 0000000..f1bb8d0
+--- /dev/null
++++ b/tests/init_spec.lua
+@@ -0,0 +1,196 @@
++local codex_ide = require("codex-ide")
++
++local function tmp_sock_path()
++  return "/tmp/codex-ide-init-test-" .. tostring(math.random(1, 1e9)) .. ".sock"
++end
++
++describe("codex-ide.init", function()
++  after_each(function()
++    codex_ide.stop()
++  end)
++
++  it("start() becomes router on a fresh socket path and answers a raw ide-context request", function()
++    local sock_path = tmp_sock_path()
++    codex_ide.setup({ socket_paths = { sock_path } })
++    codex_ide.start()
++
++    local status = codex_ide.status()
++    assert.are.equal(1, #status)
++    assert.are.equal(sock_path, status[1].path)
++    assert.are.equal("router", status[1].role)
++
++    -- Simulate Codex dialing in as a one-shot external caller.
++    local socket = require("codex-ide.socket")
++    local received = nil
++    local ext = socket.connect(sock_path, function(message)
++      received = message
++    end)
++
++    vim.wait(500, function() return true end, 50) -- let the connection establish
++
++    socket.send(ext, nil, {
++      type = "request",
++      requestId = "e2e-1",
++      method = "ide-context",
++      params = { workspaceRoot = vim.loop.cwd() },
++    })
++
++    vim.wait(1000, function() return received ~= nil end, 20)
++
++    assert.is_not_nil(received)
++    assert.are.equal("response", received.type)
++    assert.are.equal("e2e-1", received.requestId)
++    assert.are.equal("success", received.resultType)
++    assert.is_not_nil(received.result.ideContext)
++
++    socket.close(ext)
++  end)
++
++  it("stop() closes all handles and clears status", function()
++    local sock_path = tmp_sock_path()
++    codex_ide.setup({ socket_paths = { sock_path } })
++    codex_ide.start()
++    codex_ide.stop()
++
++    assert.are.equal(0, #codex_ide.status())
++  end)
++
++  it("registers a second real socket-connected client and routes to it via discovery, alongside the loopback", function()
++    -- Regression test for Task 10's Bug 2 and Bug 3, found together via two
++    -- real Neovim processes and only reproducible with a genuine second
++    -- socket connection participating in discovery alongside the router's
++    -- own loopback client -- router_spec.lua's fakes never register a
++    -- second target without the test doing it explicitly, and never have
++    -- a target answer asynchronously after a synchronous loopback response,
++    -- so neither bug was reachable from the existing suite.
++    --
++    -- Bug 2: init.lua never wired on_connect/on_disconnect into
++    -- role.acquire's callbacks, so a real accepted socket connection was
++    -- never registered with router_instance -- it got a success reply to
++    -- its own `initialize` request (so it never noticed) but was
++    -- permanently excluded from `_registered_clients()` and thus from
++    -- every future discovery broadcast.
++    --
++    -- Bug 3: router.lua's _handle_incoming_request built `awaiting` and
++    -- sent to each discovery target in one interleaved loop. The router's
++    -- own loopback client answers .send() synchronously (same-process call,
++    -- not a real round trip), so when it was the only target in `awaiting`
++    -- so far, its synchronous non-matching response emptied `awaiting`
++    -- before the loop added the next (real) target, made the pending
++    -- request look fully resolved, and deleted it -- crashing on the next
++    -- loop iteration and never delivering the broadcast to the real target.
++    --
++    -- This test's own workspaceRoot ("/tmp/codex-ide-second-client-workspace")
++    -- deliberately doesn't match this process's own cwd (the plugin repo),
++    -- so only the second, scripted client can legitimately answer
++    -- canHandle=true -- if the loopback were asked first and its
++    -- synchronous "no" corrupted `awaiting` (Bug 3), or if the second
++    -- client were never registered at all (Bug 2), this request would come
++    -- back as `no-client-found` or the router would error, not succeed
++    -- with the second client's own state.
++    local sock_path = tmp_sock_path()
++    codex_ide.setup({ socket_paths = { sock_path } })
++    codex_ide.start()
++
++    local status = codex_ide.status()
++    assert.are.equal("router", status[1].role)
++
++    local socket = require("codex-ide.socket")
++    local second_client_workspace_root = "/tmp/codex-ide-second-client-workspace"
++
++    -- A second, genuinely separate socket connection to the same path the
++    -- router is listening on -- this is what exercises socket.lua's real
++    -- accept/on_connect path a second time (the first being the router's
++    -- own bind), which is what Bug 2's fix (on_connect -> register) must
++    -- handle correctly.
++    local second_client
++    second_client = socket.connect(sock_path, function(message)
++      if message.type == "client-discovery-request" then
++        local workspace_root = message.request and message.request.params and message.request.params.workspaceRoot
++        socket.send(second_client, nil, {
++          type = "client-discovery-response",
++          requestId = message.requestId,
++          response = { canHandle = workspace_root == second_client_workspace_root },
++        })
++      elseif message.type == "request" and message.method == "ide-context" then
++        socket.send(second_client, nil, {
++          type = "response",
++          requestId = message.requestId,
++          resultType = "success",
++          method = "ide-context",
++          result = { ideContext = { activeFile = vim.NIL, openTabs = { { label = "second-client-marker.lua" } } } },
++        })
++      end
++    end)
++
++    vim.wait(500, function() return true end, 50) -- let the connection establish
++
++    socket.send(second_client, nil, {
++      type = "request",
++      requestId = "second-client-init",
++      method = "initialize",
++      params = { clientType = "neovim" },
++    })
++
++    vim.wait(500, function() return true end, 50) -- let initialize round-trip and register
++
++    -- One-shot external caller, scoped to a workspaceRoot only the second
++    -- client can answer for (not this process's own loopback cwd).
++    local received = nil
++    local ext = socket.connect(sock_path, function(message)
++      received = message
++    end)
++
++    vim.wait(500, function() return true end, 50)
++
++    socket.send(ext, nil, {
++      type = "request",
++      requestId = "route-to-second-client",
++      method = "ide-context",
++      params = { workspaceRoot = second_client_workspace_root },
++    })
++
++    vim.wait(1500, function() return received ~= nil end, 50)
++
++    assert.is_not_nil(received)
++    assert.are.equal("response", received.type)
++    assert.are.equal("route-to-second-client", received.requestId)
++    assert.are.equal("success", received.resultType)
++    assert.is_not_nil(received.result)
++    assert.are.equal("second-client-marker.lua", received.result.ideContext.openTabs[1].label)
++
++    socket.close(ext)
++    socket.close(second_client)
++  end)
++
++  it("start() becomes a client and sends initialize when the path is already bound", function()
++    local sock_path = tmp_sock_path()
++
++    -- Occupy the path first, playing the role of another Neovim instance's
++    -- router, so codex_ide.start() is forced onto the client branch.
++    local socket = require("codex-ide.socket")
++    local received_by_fake_router = nil
++    local fake_router = socket.listen(sock_path, function(conn_id, message)
++      received_by_fake_router = message
++    end)
++    assert.is_not_nil(fake_router)
++
++    codex_ide.setup({ socket_paths = { sock_path } })
++    codex_ide.start()
++
++    vim.wait(1000, function()
++      return received_by_fake_router ~= nil
++    end, 20)
++
++    assert.is_not_nil(received_by_fake_router)
++    assert.are.equal("request", received_by_fake_router.type)
++    assert.are.equal("initialize", received_by_fake_router.method)
++    assert.are.equal("neovim", received_by_fake_router.params.clientType)
++
++    local status = codex_ide.status()
++    assert.are.equal(1, #status)
++    assert.are.equal("client", status[1].role)
++
++    socket.close(fake_router)
++  end)
++end)
+diff --git a/tests/manual/probe_multi_instance.lua b/tests/manual/probe_multi_instance.lua
+new file mode 100644
+index 0000000..fb56c27
+--- /dev/null
++++ b/tests/manual/probe_multi_instance.lua
+@@ -0,0 +1,28 @@
++-- tests/manual/probe_multi_instance.lua
++-- Run with: nvim --headless -c "luafile tests/manual/probe_multi_instance.lua"
++-- Expects env var CODEX_IDE_TEST_LABEL ("A" or "B") and a distinct cwd per
++-- instance (launch each from a different directory).
++
++local LABEL = os.getenv("CODEX_IDE_TEST_LABEL") or "A"
++local OUT = os.getenv("PROBE_OUT") or ("/tmp/codex_ide_probe_multi_" .. LABEL .. ".txt")
++local log_lines = {}
++local function log(s)
++  table.insert(log_lines, s)
++  vim.fn.writefile(log_lines, OUT)
++end
++
++vim.opt.runtimepath:append(os.getenv("CODEX_IDE_REPO") or vim.fn.getcwd())
++require("codex-ide").setup()
++require("codex-ide").start()
++
++vim.wait(500, function() return false end, 50)
++
++local status = require("codex-ide").status()
++log(LABEL .. " cwd=" .. vim.loop.cwd())
++log(LABEL .. " status=" .. vim.inspect(status))
++
++-- Keep this instance alive so it can answer discovery requests routed by
++-- whichever instance ended up as router.
++vim.wait(30000, function() return false end, 500)
++
++vim.cmd("qa!")
+diff --git a/tests/manual/probe_single_instance.lua b/tests/manual/probe_single_instance.lua
+new file mode 100644
+index 0000000..27b53e9
+--- /dev/null
++++ b/tests/manual/probe_single_instance.lua
+@@ -0,0 +1,101 @@
++-- tests/manual/probe_single_instance.lua
++-- Run with: nvim --headless -c "luafile tests/manual/probe_single_instance.lua"
++-- from inside a git-trusted directory (accepts the Codex trust prompt).
++-- Requires a codex.nvim-family plugin to already be installed and configured
++-- (the user's config currently uses ishiooon/codex.nvim). This script only
++-- depends on `:Codex` opening a real terminal buffer (buftype == "terminal")
++-- running the actual `codex` CLI -- it detects that generically, not by
++-- plugin name, so it works the same regardless of which codex.nvim fork
++-- provides the `:Codex` command.
++
++local OUT = os.getenv("PROBE_OUT") or "/tmp/codex_ide_probe_single.txt"
++local log_lines = {}
++local function log(s)
++  table.insert(log_lines, s)
++  vim.fn.writefile(log_lines, OUT)
++end
++
++local function buf_text(buf)
++  return table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
++end
++
++vim.opt.runtimepath:append(vim.fn.getcwd())
++require("codex-ide").setup()
++require("codex-ide").start()
++log("codex-ide started, status=" .. vim.inspect(require("codex-ide").status()))
++
++vim.cmd("Codex")
++
++local termbuf
++for _ = 1, 20 do
++  for _, w in ipairs(vim.api.nvim_list_wins()) do
++    local b = vim.api.nvim_win_get_buf(w)
++    if vim.bo[b].buftype == "terminal" then
++      termbuf = b
++    end
++  end
++  if termbuf then
++    break
++  end
++  vim.wait(300, function() return false end, 100)
++end
++log("termbuf=" .. tostring(termbuf))
++if not termbuf then
++  log("NO TERMINAL BUFFER FOUND")
++  vim.cmd("qa!")
++  return
++end
++local chan = vim.bo[termbuf].channel
++
++local saw_trust = false
++for _ = 1, 15 do
++  vim.wait(1000, function() return false end, 200)
++  if buf_text(termbuf):find("trust") then
++    saw_trust = true
++    break
++  end
++end
++log("saw_trust=" .. tostring(saw_trust))
++if saw_trust then
++  vim.fn.chansend(chan, "\r")
++end
++
++local saw_main = false
++for _ = 1, 15 do
++  vim.wait(1000, function() return false end, 200)
++  local text = buf_text(termbuf)
++  if text:find("model:") or text:find("Explain this codebase") then
++    saw_main = true
++    break
++  end
++end
++log("saw_main=" .. tostring(saw_main))
++
++log("sending /ide + enter")
++vim.fn.chansend(chan, "/ide")
++vim.wait(700, function() return false end, 100)
++vim.fn.chansend(chan, "\r")
++
++local final_text = ""
++for i = 1, 8 do
++  vim.wait(2000, function() return false end, 200)
++  final_text = buf_text(termbuf)
++  if final_text:find("could not be enabled") or final_text:find("activeFile") or final_text:find("Active file") then
++    break
++  end
++  log(("snapshot %d"):format(i))
++end
++
++log("--- final buffer ---")
++for _, l in ipairs(vim.api.nvim_buf_get_lines(termbuf, 0, -1, false)) do
++  log("| " .. l)
++end
++
++local success = not final_text:find("could not be enabled")
++log("RESULT: " .. (success and "SUCCESS -- IDE context accepted" or "FAILURE -- still rejected"))
++
++for _, path in ipairs(require("codex-ide").state.socket_paths) do
++  log("socket path checked: " .. path .. " exists=" .. tostring(vim.loop.fs_stat(path) ~= nil))
++end
++
++vim.cmd("qa!")
+diff --git a/tests/minimal_init.lua b/tests/minimal_init.lua
+new file mode 100644
+index 0000000..1f88af7
+--- /dev/null
++++ b/tests/minimal_init.lua
+@@ -0,0 +1,10 @@
++-- tests/minimal_init.lua
++local plenary_dir = vim.fn.expand("~/.local/share/nvim/lazy/plenary.nvim")
++if vim.fn.isdirectory(plenary_dir) == 0 then
++  error("plenary.nvim not found at " .. plenary_dir .. " -- required for tests")
++end
++
++vim.opt.runtimepath:append(plenary_dir)
++vim.opt.runtimepath:append(vim.fn.getcwd())
++
++vim.cmd("runtime plugin/plenary.vim")
+diff --git a/tests/role_spec.lua b/tests/role_spec.lua
+new file mode 100644
+index 0000000..2268116
+--- /dev/null
++++ b/tests/role_spec.lua
+@@ -0,0 +1,188 @@
++-- tests/role_spec.lua
++local role = require("codex-ide.role")
++
++local function make_fake_socket(script)
++  -- `script` is a list describing what listen/connect should do, consumed in order.
++  local calls = { listen = {}, connect = {} }
++  local fake = {}
++
++  function fake.listen(path, on_message, on_connect, on_disconnect)
++    table.insert(calls.listen, path)
++    local step = table.remove(script, 1)
++    if step.action == "listen_ok" then
++      return { kind = "server", path = path }, nil
++    else
++      return nil, step.err
++    end
++  end
++
++  function fake.connect(path, on_message, on_connect, on_disconnect)
++    table.insert(calls.connect, path)
++    local step = table.remove(script, 1)
++    local handle = { kind = "client", path = path }
++    -- Real socket.connect always resolves asynchronously (vim.schedule) --
++    -- mirror that here so these tests actually exercise role.lua's async
++    -- handling instead of masking a timing bug behind a synchronous fake.
++    vim.schedule(function()
++      if step.action == "connect_ok" then
++        if on_connect then
++          on_connect()
++        end
++      else
++        if on_disconnect then
++          on_disconnect()
++        end
++      end
++    end)
++    return handle, nil
++  end
++
++  return fake, calls
++end
++
++describe("codex-ide.role", function()
++  it("becomes the router when bind succeeds", function()
++    local script = { { action = "listen_ok" } }
++    local fake_socket, calls = make_fake_socket(script)
++
++    local result_role, result_handle
++    role.acquire("/tmp/fake.sock", {}, { socket = fake_socket }, function(r, h)
++      result_role, result_handle = r, h
++    end)
++
++    -- The router branch settles synchronously (bind/listen are sync).
++    assert.are.equal("router", result_role)
++    assert.are.equal("server", result_handle.kind)
++    assert.are.same({ "/tmp/fake.sock" }, calls.listen)
++  end)
++
++  it("becomes a client when bind fails with EADDRINUSE and connect succeeds", function()
++    local script = {
++      { action = "listen_fail", err = "EADDRINUSE: address already in use" },
++      { action = "connect_ok" },
++    }
++    local fake_socket, calls = make_fake_socket(script)
++
++    local result_role, result_handle
++    role.acquire("/tmp/fake.sock", {}, { socket = fake_socket }, function(r, h)
++      result_role, result_handle = r, h
++    end)
++
++    vim.wait(1000, function()
++      return result_role ~= nil
++    end, 20)
++
++    assert.are.equal("client", result_role)
++    assert.are.equal("client", result_handle.kind)
++    assert.are.equal(1, #calls.listen)
++    assert.are.equal(1, #calls.connect)
++  end)
++
++  it("adapts the client-role reader's 1-arg on_message(message) to the 2-arg (conn_id, message) callback shape", function()
++    -- Regression test for Task 10's Bug 1: socket.listen's reader invokes
++    -- on_message(conn_id, message) but socket.connect's reader invokes
++    -- on_message(message) (1 arg -- a client handle only ever has the one
++    -- connection to the router). role.acquire used to forward
++    -- callbacks.on_message straight into socket.connect, so the real
++    -- message table landed in the conn_id parameter and message was
++    -- always nil on the client-role branch. This fake mirrors socket.lua's
++    -- real contract precisely (unlike the other tests in this file, which
++    -- never invoke on_message at all) by calling the client's on_message
++    -- with a single argument, then asserts callbacks.on_message -- the
++    -- 2-arg function role.acquire's caller (init.lua) actually wrote --
++    -- receives (nil, message), not (message, nil).
++    local sentinel_message = { type = "request", requestId = "sentinel-1", method = "ide-context" }
++
++    local script = {
++      { action = "listen_fail", err = "EADDRINUSE: address already in use" },
++      { action = "connect_ok" },
++    }
++    local calls = { listen = {}, connect = {} }
++    local fake_socket = {}
++
++    function fake_socket.listen(path, on_message, on_connect, on_disconnect)
++      table.insert(calls.listen, path)
++      local step = table.remove(script, 1)
++      if step.action == "listen_ok" then
++        return { kind = "server", path = path }, nil
++      else
++        return nil, step.err
++      end
++    end
++
++    function fake_socket.connect(path, on_message, on_connect, on_disconnect)
++      table.insert(calls.connect, path)
++      local step = table.remove(script, 1)
++      local handle = { kind = "client", path = path }
++      vim.schedule(function()
++        if step.action == "connect_ok" then
++          if on_connect then
++            on_connect()
++          end
++          -- Real socket.connect's reader calls on_message(message) --
++          -- exactly 1 argument, matching socket.lua's attach_reader/M.connect
++          -- contract -- once real data arrives on the pipe.
++          vim.schedule(function()
++            on_message(sentinel_message)
++          end)
++        else
++          if on_disconnect then
++            on_disconnect()
++          end
++        end
++      end)
++      return handle, nil
++    end
++
++    local received_conn_id, received_message = "unset", "unset"
++    local result_role
++
++    role.acquire("/tmp/fake.sock", {
++      on_message = function(conn_id, message)
++        received_conn_id, received_message = conn_id, message
++      end,
++    }, { socket = fake_socket }, function(r, h)
++      result_role = r
++    end)
++
++    vim.wait(1000, function()
++      return result_role ~= nil and received_message ~= "unset"
++    end, 20)
++
++    assert.are.equal("client", result_role)
++    assert.is_nil(received_conn_id)
++    assert.are.same(sentinel_message, received_message)
++  end)
++
++  it("deletes a stale socket file and takes over as router when connect fails", function()
++    local script = {
++      { action = "listen_fail", err = "EADDRINUSE: address already in use" },
++      { action = "connect_fail" }, -- stale file, nothing listening
++      { action = "listen_ok" }, -- retry after deleting the stale file
++    }
++    local fake_socket, calls = make_fake_socket(script)
++
++    local deleted_paths = {}
++    local deps = {
++      socket = fake_socket,
++      delete_file = function(path)
++        table.insert(deleted_paths, path)
++      end,
++    }
++
++    local result_role, result_handle
++    role.acquire("/tmp/fake.sock", {}, deps, function(r, h)
++      result_role, result_handle = r, h
++    end)
++
++    vim.wait(1000, function()
++      return result_role ~= nil
++    end, 20)
++
++    assert.are.equal("router", result_role)
++    assert.are.equal("server", result_handle.kind)
++    assert.are.same({ "/tmp/fake.sock" }, deleted_paths)
++    assert.are.equal(2, #calls.listen)
++    assert.are.equal(1, #calls.connect)
++  end)
++end)
+diff --git a/tests/router_spec.lua b/tests/router_spec.lua
+new file mode 100644
+index 0000000..a5fd05b
+--- /dev/null
++++ b/tests/router_spec.lua
+@@ -0,0 +1,213 @@
++local router_module = require("codex-ide.router")
++
++local function capture()
++  local sent = {}
++  local fn = function(message)
++    table.insert(sent, message)
++  end
++  return fn, sent
++end
++
++describe("codex-ide.router", function()
++  it("assigns a clientId on initialize", function()
++    local router = router_module.new()
++    local send, sent = capture()
++    local conn_id = router:register(send)
++
++    router:handle_message(conn_id, {
++      type = "request",
++      requestId = "req-1",
++      method = "initialize",
++      params = { clientType = "neovim" },
++    }, send)
++
++    assert.are.equal(1, #sent)
++    assert.are.equal("response", sent[1].type)
++    assert.are.equal("req-1", sent[1].requestId)
++    assert.are.equal("success", sent[1].resultType)
++    assert.are.equal(conn_id, sent[1].result.clientId)
++  end)
++
++  it("replies no-client-found when no client can handle the workspaceRoot", function()
++    local router = router_module.new()
++    local respond, sent = capture()
++
++    -- external caller, never registered/initialized
++    router:handle_message("ext-1", {
++      type = "request",
++      requestId = "req-2",
++      method = "ide-context",
++      params = { workspaceRoot = "/some/project" },
++    }, respond)
++
++    assert.are.equal(1, #sent)
++    assert.are.equal("response", sent[1].type)
++    assert.are.equal("error", sent[1].resultType)
++    assert.are.equal("no-client-found", sent[1].error)
++  end)
++
++  it("broadcasts discovery to registered clients and forwards to the one that can handle it", function()
++    local router = router_module.new()
++
++    local client_a_send, client_a_sent = capture()
++    local client_a_id = router:register(client_a_send)
++    router:handle_message(client_a_id, {
++      type = "request", requestId = "init-a", method = "initialize", params = { clientType = "neovim" },
++    }, client_a_send)
++
++    local client_b_send, client_b_sent = capture()
++    local client_b_id = router:register(client_b_send)
++    router:handle_message(client_b_id, {
++      type = "request", requestId = "init-b", method = "initialize", params = { clientType = "neovim" },
++    }, client_b_send)
++
++    local ext_respond, ext_sent = capture()
++    router:handle_message("ext-1", {
++      type = "request", requestId = "req-3", method = "ide-context",
++      params = { workspaceRoot = "/project-b" },
++    }, ext_respond)
++
++    -- both clients should have received a discovery request
++    local function find_discovery(sent)
++      for _, msg in ipairs(sent) do
++        if msg.type == "client-discovery-request" then
++          return msg
++        end
++      end
++      return nil
++    end
++    local discovery_a = find_discovery(client_a_sent)
++    local discovery_b = find_discovery(client_b_sent)
++    assert.is_not_nil(discovery_a)
++    assert.is_not_nil(discovery_b)
++    assert.are.equal("ide-context", discovery_a.request.method)
++
++    -- A says no, B says yes
++    router:handle_message(client_a_id, {
++      type = "client-discovery-response", requestId = discovery_a.requestId,
++      response = { canHandle = false },
++    }, client_a_send)
++    router:handle_message(client_b_id, {
++      type = "client-discovery-response", requestId = discovery_b.requestId,
++      response = { canHandle = true },
++    }, client_b_send)
++
++    -- router should now forward the real request to B
++    local forwarded
++    for _, msg in ipairs(client_b_sent) do
++      if msg.type == "request" and msg.method == "ide-context" then
++        forwarded = msg
++      end
++    end
++    assert.is_not_nil(forwarded)
++    assert.are.equal("/project-b", forwarded.params.workspaceRoot)
++
++    -- B answers, router relays back to the external caller (not to A)
++    router:handle_message(client_b_id, {
++      type = "response", requestId = forwarded.requestId, resultType = "success",
++      method = "ide-context", handledByClientId = client_b_id,
++      result = { ideContext = { activeFile = vim.NIL, openTabs = {} } },
++    }, client_b_send)
++
++    assert.are.equal(1, #ext_sent)
++    assert.are.equal("success", ext_sent[1].resultType)
++    assert.are.equal("req-3", ext_sent[1].requestId)
++  end)
++
++  it("resolves the pending request with no-client-found when the last awaited client disconnects mid-discovery", function()
++    local router = router_module.new()
++
++    local client_a_send, client_a_sent = capture()
++    local client_a_id = router:register(client_a_send)
++    router:handle_message(client_a_id, {
++      type = "request", requestId = "init-a", method = "initialize", params = { clientType = "neovim" },
++    }, client_a_send)
++
++    local client_b_send, client_b_sent = capture()
++    local client_b_id = router:register(client_b_send)
++    router:handle_message(client_b_id, {
++      type = "request", requestId = "init-b", method = "initialize", params = { clientType = "neovim" },
++    }, client_b_send)
++
++    local ext_respond, ext_sent = capture()
++    router:handle_message("ext-1", {
++      type = "request", requestId = "req-4", method = "ide-context",
++      params = { workspaceRoot = "/project-x" },
++    }, ext_respond)
++
++    local function find_discovery(sent)
++      for _, msg in ipairs(sent) do
++        if msg.type == "client-discovery-request" then
++          return msg
++        end
++      end
++      return nil
++    end
++    local discovery_a = find_discovery(client_a_sent)
++    local discovery_b = find_discovery(client_b_sent)
++    assert.is_not_nil(discovery_a)
++    assert.is_not_nil(discovery_b)
++
++    -- A answers "no"; B is now the sole remaining awaited client.
++    router:handle_message(client_a_id, {
++      type = "client-discovery-response", requestId = discovery_a.requestId,
++      response = { canHandle = false },
++    }, client_a_send)
++
++    -- B disconnects before ever answering.
++    router:unregister(client_b_id)
++
++    assert.are.equal(1, #ext_sent)
++    assert.are.equal("response", ext_sent[1].type)
++    assert.are.equal("error", ext_sent[1].resultType)
++    assert.are.equal("no-client-found", ext_sent[1].error)
++    assert.are.equal("req-4", ext_sent[1].requestId)
++  end)
++
++  it("resolves the pending request with no-client-found when the client disconnects after being forwarded the request", function()
++    local router = router_module.new()
++
++    local client_send, client_sent = capture()
++    local client_id = router:register(client_send)
++    router:handle_message(client_id, {
++      type = "request", requestId = "init-c", method = "initialize", params = { clientType = "neovim" },
++    }, client_send)
++
++    local ext_respond, ext_sent = capture()
++    router:handle_message("ext-1", {
++      type = "request", requestId = "req-5", method = "ide-context",
++      params = { workspaceRoot = "/project-y" },
++    }, ext_respond)
++
++    local discovery
++    for _, msg in ipairs(client_sent) do
++      if msg.type == "client-discovery-request" then
++        discovery = msg
++      end
++    end
++    assert.is_not_nil(discovery)
++
++    -- Client says it can handle it, so the router forwards the real request.
++    router:handle_message(client_id, {
++      type = "client-discovery-response", requestId = discovery.requestId,
++      response = { canHandle = true },
++    }, client_send)
++
++    local forwarded
++    for _, msg in ipairs(client_sent) do
++      if msg.type == "request" and msg.method == "ide-context" then
++        forwarded = msg
++      end
++    end
++    assert.is_not_nil(forwarded)
++
++    -- Client disconnects before ever answering the forwarded request.
++    router:unregister(client_id)
++
++    assert.are.equal(1, #ext_sent)
++    assert.are.equal("response", ext_sent[1].type)
++    assert.are.equal("error", ext_sent[1].resultType)
++    assert.are.equal("no-client-found", ext_sent[1].error)
++    assert.are.equal("req-5", ext_sent[1].requestId)
++  end)
++end)
+diff --git a/tests/socket_spec.lua b/tests/socket_spec.lua
+new file mode 100644
+index 0000000..41fc693
+--- /dev/null
++++ b/tests/socket_spec.lua
+@@ -0,0 +1,146 @@
++-- tests/socket_spec.lua
++local socket = require("codex-ide.socket")
++
++local function tmp_sock_path()
++  return "/tmp/codex-ide-test-" .. tostring(math.random(1, 1e9)) .. ".sock"
++end
++
++describe("codex-ide.socket", function()
++  it("lets a client connect to a listening server and exchange one message each way", function()
++    local sock_path = tmp_sock_path()
++    local server_received, client_received = nil, nil
++
++    -- NOTE: `server` must be forward-declared before the socket.listen()
++    -- call, not combined into one `local server = socket.listen(...)`
++    -- statement. Lua's `local x = expr` only brings `x` into scope *after*
++    -- the statement -- a closure inside `expr` that references `x` would
++    -- otherwise capture whatever `x` meant beforehand (an outer local, or
++    -- nil/global), never the variable being declared. Verified empirically:
++    -- this exact pattern silently captures global `server` (nil) instead.
++    local server
++    server = socket.listen(sock_path, function(conn_id, message)
++      server_received = message
++      socket.send(server, conn_id, { pong = true })
++    end)
++    assert.is_not_nil(server)
++
++    local client = socket.connect(sock_path, function(message)
++      client_received = message
++    end)
++    assert.is_not_nil(client)
++
++    vim.wait(1000, function()
++      return server_received ~= nil and client_received ~= nil
++    end, 20)
++
++    socket.send(client, nil, { ping = true })
++
++    vim.wait(1000, function()
++      return server_received ~= nil and client_received ~= nil
++    end, 20)
++
++    assert.is_true(server_received.ping)
++    assert.is_true(client_received.pong)
++
++    socket.close(client)
++    socket.close(server)
++  end)
++
++  it("reports EADDRINUSE-style failure when the path is already bound", function()
++    local sock_path = tmp_sock_path()
++    local server1 = socket.listen(sock_path, function() end)
++    assert.is_not_nil(server1)
++
++    local server2, err = socket.listen(sock_path, function() end)
++    assert.is_nil(server2)
++    assert.is_not_nil(err)
++    assert.is_not_nil(err:match("EADDRINUSE"))
++
++    socket.close(server1)
++  end)
++
++  it("reports failure when connecting to a path nothing is listening on", function()
++    local sock_path = tmp_sock_path() -- never bound
++    local connect_failed = false
++    local client, err = socket.connect(sock_path, function() end, nil, function()
++      connect_failed = true
++    end)
++
++    vim.wait(500, function() return connect_failed end, 20)
++    assert.is_true(connect_failed)
++  end)
++
++  it("calls on_disconnect when the peer closes", function()
++    local sock_path = tmp_sock_path()
++    local server_disconnected = false
++
++    local server = socket.listen(sock_path, function() end, nil, function()
++      server_disconnected = true
++    end)
++    local client = socket.connect(sock_path, function() end)
++
++    vim.wait(500, function() return true end, 50) -- let the connection establish
++    socket.close(client)
++
++    vim.wait(1000, function() return server_disconnected end, 20)
++    assert.is_true(server_disconnected)
++
++    socket.close(server)
++  end)
++
++  it("creates a missing parent directory (mode 0700) before binding, and stays idempotent on retry", function()
++    -- Regression test for Task 9: the real Codex TUI is always the IPC
++    -- *client* and never creates the socket's parent directory itself --
++    -- see openai/codex's tui/src/ide_context/ipc.rs::validate_unix_socket_path,
++    -- which requires the parent to already exist (owned by the current
++    -- user, not group/world-writable) before it will even attempt to
++    -- connect. Whichever side binds (us, playing router) must create that
++    -- directory first. socket.lua's M.listen() previously called
++    -- uv pipe:bind() directly, which fails with EACCES when the parent
++    -- doesn't exist -- true on a fresh machine, and never caught here
++    -- before because every other test in this file binds a flat path
++    -- directly under /tmp, which always exists.
++    --
++    -- NOTE on uniqueness: `math.random` is unseeded per-process, so plain
++    -- `math.random(1, 1e9)` returns the *same* value across separate
++    -- `nvim --headless` invocations (verified empirically) -- harmless for
++    -- the other tests' flat, self-closed `.sock` files, but this test's
++    -- precondition assertion needs the parent directory to genuinely not
++    -- exist yet, so mix in `vim.loop.hrtime()` (real per-process wall
++    -- time) for actual uniqueness, and remove the directory tree
++    -- afterwards so reruns never depend on luck either way.
++    local unique = tostring(math.random(1, 1e9)) .. "-" .. tostring(vim.loop.hrtime())
++    local parent_dir = "/tmp/codex-ide-test-" .. unique .. "/nested/sub"
++    local sock_path = parent_dir .. "/test.sock"
++
++    assert.are.equal(0, vim.fn.isdirectory(parent_dir), "precondition: parent dir must not exist yet")
++
++    local ok, err_msg = pcall(function()
++      local server1, err1 = socket.listen(sock_path, function() end)
++      assert.is_not_nil(server1)
++      assert.is_nil(err1)
++      assert.are.equal(1, vim.fn.isdirectory(parent_dir), "parent dir should now exist")
++
++      local mode = vim.fn.getfperm(parent_dir)
++      assert.are.equal("rwx------", mode, "parent dir should be owner-only (0700), not group/world-writable")
++
++      socket.close(server1)
++
++      -- Idempotency: listening again after the parent dir already exists
++      -- (e.g. a second start_session/role.acquire on a subsequent run) must
++      -- not error or attempt to double-create it.
++      local sock_path2 = parent_dir .. "/test2.sock"
++      local server2, err2 = socket.listen(sock_path2, function() end)
++      assert.is_not_nil(server2)
++      assert.is_nil(err2)
++
++      socket.close(server2)
++    end)
++
++    vim.fn.delete("/tmp/codex-ide-test-" .. unique, "rf")
++
++    if not ok then
++      error(err_msg, 0)
++    end
++  end)
++end)
+diff --git a/tests/statusline_spec.lua b/tests/statusline_spec.lua
+new file mode 100644
+index 0000000..d8d6a28
+--- /dev/null
++++ b/tests/statusline_spec.lua
+@@ -0,0 +1,52 @@
++-- tests/statusline_spec.lua
++local statusline = require("codex-ide.statusline")
++
++describe("codex-ide.statusline", function()
++  describe("component", function()
++    it("returns an empty string when there are no active sessions", function()
++      assert.are.equal("", statusline.component({}))
++    end)
++
++    it("summarizes a router session with connected clients", function()
++      local text = statusline.component({
++        { path = "/tmp/x.sock", role = "router", connected_clients = 2 },
++      })
++      assert.is_not_nil(text:match("router"))
++      assert.is_not_nil(text:match("2"))
++    end)
++
++    it("summarizes a client session", function()
++      local text = statusline.component({
++        { path = "/tmp/x.sock", role = "client", connected_clients = 0 },
++      })
++      assert.is_not_nil(text:match("client"))
++    end)
++
++    it("summarizes multiple sessions on one line", function()
++      local text = statusline.component({
++        { path = "/tmp/a.sock", role = "router", connected_clients = 1 },
++        { path = "/tmp/b.sock", role = "client", connected_clients = 0 },
++      })
++      assert.is_not_nil(text:match("router"))
++      assert.is_not_nil(text:match("client"))
++    end)
++  end)
++
++  describe("lualine_spec", function()
++    it("produces a table whose first element is a callable returning component()'s output", function()
++      local spec = statusline.lualine_spec(function()
++        return { { path = "/tmp/x.sock", role = "router", connected_clients = 1 } }
++      end)
++      assert.are.equal("function", type(spec[1]))
++      local text = spec[1]()
++      assert.is_not_nil(text:match("router"))
++    end)
++
++    it("has a cond function that is false when there are no sessions", function()
++      local spec = statusline.lualine_spec(function()
++        return {}
++      end)
++      assert.is_false(spec.cond())
++    end)
++  end)
++end)

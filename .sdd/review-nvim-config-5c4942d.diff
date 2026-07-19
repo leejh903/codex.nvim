@@ -1,0 +1,70 @@
+commit 5c4942d98f242ad14ee1726dca3d718798d993d4
+Author: leejh903 <leejh903@gmail.com>
+Date:   Sun Jul 19 12:38:30 2026 +0900
+
+    Wire codex-ide.nvim into Neovim config with eager start
+    
+    Adds codex-ide.nvim as a local-dir lazy.nvim plugin (lazy = false)
+    that calls setup() + start() directly at startup, rather than gating
+    on the Codex terminal opening as originally planned: the paired
+    plugin is now ishiooon/codex.nvim, which never sets a distinguishing
+    filetype on its terminal buffer (only buftype = "terminal"), so a
+    TermOpen-filetype match would never fire. Starting eagerly also
+    avoids a race where codex could ask /ide before the router/client
+    role finished being acquired. Also wires router/client status into
+    lualine_x.
+    
+    Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+
+diff --git a/.config/nvim/lua/brad/plugins.lua b/.config/nvim/lua/brad/plugins.lua
+index 77dda9b..adef7cf 100644
+--- a/.config/nvim/lua/brad/plugins.lua
++++ b/.config/nvim/lua/brad/plugins.lua
+@@ -99,7 +99,19 @@ require("lazy").setup({
+   {
+     "nvim-lualine/lualine.nvim",
+     config = function()
+-      require("lualine").setup({ options = { theme = "catppuccin-nvim" } })
++      require("lualine").setup({
++        options = { theme = "catppuccin-nvim" },
++        sections = {
++          lualine_x = {
++            require("codex-ide.statusline").lualine_spec(function()
++              return require("codex-ide").status()
++            end),
++            "encoding",
++            "fileformat",
++            "filetype",
++          },
++        },
++      })
+     end,
+   },
+ 
+@@ -637,6 +649,26 @@ require("lazy").setup({
+     },
+   },
+ 
++  -- [[ Codex IDE context ]]
++  -- 실제 codex CLI가 /ide로 물어볼 때 nvim의 현재 파일/선택영역을 응답
++  -- (ishiooon/codex.nvim은 순정 터미널 wrapper라 이 프로토콜을 모름)
++  -- 터미널이 열릴 때를 감지해서 시작하는 대신 nvim 시작 시 바로 시작함:
++  -- ishiooon/codex.nvim은 터미널 버퍼에 filetype = "codex"를 설정하지 않아서
++  -- (buftype = "terminal"만 설정) TermOpen 감지가 애초에 불가능하고, 설령
++  -- 가능하더라도 codex 프로세스가 이미 뜬 뒤 라우터/클라이언트 역할이 아직
++  -- 정해지지 않은 채로 /ide 요청이 들어올 수 있는 race condition이 있음.
++  -- 소켓 리스너를 여는 비용은 미미하고, codex 터미널을 그 세션에서 한 번도
++  -- 안 열더라도 무해함 (claudecode.nvim의 WebSocket 서버도 같은 방식).
++  {
++    dir = vim.fn.expand("~/projects/codex-ide.nvim"),
++    name = "codex-ide.nvim",
++    lazy = false,
++    config = function()
++      require("codex-ide").setup()
++      require("codex-ide").start()
++    end,
++  },
++
+   -- [[ Obsidian ]]
+   {
+     "epwalsh/obsidian.nvim",

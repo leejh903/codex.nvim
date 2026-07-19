@@ -11,20 +11,26 @@ and open tabs from Neovim.
 No other Neovim `codex.nvim` plugin found (as of 2026-07) implements the
 protocol Codex's own `/ide` command actually speaks — verified empirically
 against several candidates this project replaced, including one
-(`ishiooon/codex.nvim`) that reimplements Claude Code's lockfile + WebSocket
-scheme with the env vars renamed, which is a different protocol Codex does
-not speak, confirmed non-functional against the real `codex` binary. See
-`docs/superpowers/specs/2026-07-19-codex-ide-nvim-design.md` in the dotfiles
-nvim config repo for the wire protocol details and how they were confirmed
-against both the `openai/codex` Rust source and a reverse-engineered VS Code
-extension reference.
+(`ishiooon/codex.nvim`, a different, unaffiliated project of the same name)
+that reimplements Claude Code's lockfile + WebSocket scheme with the env
+vars renamed, which is a different protocol Codex does not speak, confirmed
+non-functional against the real `codex` binary.
 
-## Install (lazy.nvim, local path)
+## Requirements
+
+- Neovim >= 0.10
+- The real [`codex` CLI](https://github.com/openai/codex), installed and
+  logged in (`codex login`)
+- [`folke/snacks.nvim`](https://github.com/folke/snacks.nvim) (used for the
+  built-in terminal)
+
+## Install
+
+Using [lazy.nvim](https://github.com/folke/lazy.nvim):
 
 ```lua
 {
-  dir = "~/projects/codex.nvim",
-  name = "codex.nvim",
+  "leejh903/codex.nvim",
   dependencies = { "folke/snacks.nvim" },
   lazy = false,
   config = function()
@@ -59,13 +65,39 @@ opened — the same pattern `claudecode.nvim` uses for its WebSocket server.
 - `:CodexSend` (visual mode) — reference the current selection in the terminal's prompt as an `@file:line-line` mention (Codex's own native mention syntax; resolves via fuzzy file search and attaches the referenced range) — for pointing at a *past* selection no longer under the cursor. The IDE IPC provider already shares the *current* file/selection automatically the moment Codex asks via `/ide`, so this is for the separate "let me point you at something else" case, mirroring `claudecode.nvim`'s send-selection UX via Codex's own prompt syntax rather than a push RPC Codex's protocol doesn't expose.
 - `:CodexIpcStart` / `:CodexIpcStop` / `:CodexIpcStatus` — manage the IDE IPC provider directly (auto-started at Neovim startup; these are for manual control/debugging, not part of normal daily use)
 
+### Optional: live "current file" statusline component
+
+`codex.current_file` tracks the most recently focused real file buffer
+(staying "sticky" while focus is in the `:Codex` terminal itself), and
+`codex.statusline` turns that into a [lualine](https://github.com/nvim-lualine/lualine.nvim)
+component:
+
+```lua
+require("codex.current_file").setup()
+
+require("lualine").setup({
+  sections = {
+    lualine_x = {
+      require("codex.statusline").lualine_spec(require("codex.current_file").get),
+    },
+  },
+})
+```
+
+### Optional: auto-enable IDE context
+
+`codex.terminal`'s `auto_enable_ide` option (default `true`) polls a newly
+opened `:Codex` terminal for the real TUI's ready banner and automatically
+types `/ide` for you, so IDE context is on from the start of every session
+without doing it by hand. Set `auto_enable_ide = false` in
+`require("codex.terminal").setup({...})` to disable it.
+
 ## Multi-instance behavior
 
 The first Neovim instance to start becomes the router for a given socket
 path; every other instance connects as a client and only answers
 `ide-context` requests whose `workspaceRoot` matches its own buffers/cwd/LSP
-workspace folders. See `docs/superpowers/specs/2026-07-19-codex-ide-nvim-design.md`
-in the dotfiles nvim config repo for the full design rationale.
+workspace folders.
 
 ## Known limitations
 
@@ -80,10 +112,33 @@ in the dotfiles nvim config repo for the full design rationale.
   client instances do not detect this and self-promote automatically —
   `role.lua`'s stale-socket takeover only runs the next time `role.acquire`
   is invoked, i.e. on the next `require("codex").stop()` followed by
-  `require("codex").start()`, not on socket disconnect. Verified
-  manually in Task 10: after killing the router process, a surviving client
-  instance kept reporting `role = "client"` indefinitely (new connection
-  attempts to the now-orphaned socket path failed outright), until
-  `stop()`/`start()` was called explicitly inside its process, at which
-  point it correctly took over as router. Automatic reconnect-on-disconnect
-  is tracked as a follow-up (v1.1).
+  `require("codex").start()`, not on socket disconnect. Verified manually:
+  after killing the router process, a surviving client instance kept
+  reporting `role = "client"` indefinitely (new connection attempts to the
+  now-orphaned socket path failed outright), until `stop()`/`start()` was
+  called explicitly inside its process, at which point it correctly took
+  over as router. Automatic reconnect-on-disconnect is tracked as a
+  follow-up (v1.1).
+
+## Development
+
+This project was built test-first; the full suite lives under `tests/` and
+runs via [plenary.nvim](https://github.com/nvim-lua/plenary.nvim)'s busted
+harness:
+
+```sh
+nvim --headless --noplugin -u tests/minimal_init.lua \
+  -c "lua require('plenary.busted').run('tests/context_spec.lua')" -c "qa!"
+```
+
+(swap in any file under `tests/`; `plenary.nvim` must be on the runtimepath
+— `tests/minimal_init.lua` expects it at `~/.local/share/nvim/lazy/plenary.nvim`).
+
+`.sdd/` contains the task-by-task development ledger (briefs,
+implementation reports, and review diffs) from the project's original
+subagent-driven-development build, kept for anyone curious how it came
+together.
+
+## License
+
+[MIT](LICENSE)
