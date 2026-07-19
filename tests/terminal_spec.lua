@@ -217,4 +217,103 @@ describe("codex.terminal", function()
       assert.is_false(sent)
     end)
   end)
+
+  describe("auto_enable_ide", function()
+    -- A synchronous, manually-driven fake for vim.defer_fn: queues callbacks
+    -- instead of waiting on a real timer, so tests control exactly how many
+    -- poll ticks happen and can change buffer content between them.
+    local function make_fake_scheduler()
+      local queue = {}
+      local defer_fn = function(cb) table.insert(queue, cb) end
+      local function tick()
+        local cb = table.remove(queue, 1)
+        if cb then
+          cb()
+        end
+      end
+      return defer_fn, tick
+    end
+
+    it("sends /ide once the TUI's ready banner appears in the terminal buffer", function()
+      local defer_fn, tick = make_fake_scheduler()
+      local sent = {}
+      local fake_chansend = function(chan, data) table.insert(sent, data) end
+
+      local fake_term_buf = vim.api.nvim_create_buf(false, true)
+      local fake_snacks, opens = make_fake_snacks({
+        make_fake_term({ buf = fake_term_buf }),
+      })
+
+      terminal.state.config.auto_enable_ide = true
+      terminal.toggle(nil, { snacks = fake_snacks, defer_fn = defer_fn, chansend = fake_chansend })
+      assert.are.equal(1, #opens)
+
+      -- First poll tick: banner hasn't rendered yet, nothing sent.
+      tick()
+      assert.are.equal(0, #sent)
+
+      -- Banner appears; next tick should detect it and send /ide.
+      vim.api.nvim_buf_set_lines(fake_term_buf, 0, -1, false, { "some boot output", "model:     gpt-5.6-sol" })
+      tick()
+
+      assert.are.equal(1, #sent)
+      assert.are.equal("/ide\r", sent[1])
+    end)
+
+    it("does not send /ide when auto_enable_ide is disabled", function()
+      local defer_fn, _ = make_fake_scheduler()
+      local sent = {}
+      local fake_snacks, _ = make_fake_snacks({ make_fake_term({}) })
+
+      terminal.state.config.auto_enable_ide = false
+      terminal.toggle(nil, {
+        snacks = fake_snacks,
+        defer_fn = defer_fn,
+        chansend = function(_, data) table.insert(sent, data) end,
+      })
+
+      assert.are.equal(0, #sent) -- never even scheduled a poll
+    end)
+
+    it("gives up silently after the banner never appears", function()
+      local defer_fn, tick = make_fake_scheduler()
+      local sent = {}
+      local fake_term_buf = vim.api.nvim_create_buf(false, true) -- stays empty the whole test
+      local fake_snacks, _ = make_fake_snacks({ make_fake_term({ buf = fake_term_buf }) })
+
+      terminal.state.config.auto_enable_ide = true
+      terminal.toggle(nil, {
+        snacks = fake_snacks,
+        defer_fn = defer_fn,
+        chansend = function(_, data) table.insert(sent, data) end,
+      })
+
+      -- Exhaust every scheduled poll; buffer never gets a ready marker.
+      for _ = 1, 40 do
+        tick()
+      end
+
+      assert.are.equal(0, #sent)
+    end)
+
+    it("does not re-send /ide on later poll ticks after already sending it once", function()
+      local defer_fn, tick = make_fake_scheduler()
+      local sent = {}
+      local fake_term_buf = vim.api.nvim_create_buf(false, true)
+      vim.api.nvim_buf_set_lines(fake_term_buf, 0, -1, false, { "model:     gpt-5.6-sol" }) -- ready immediately
+      local fake_snacks, _ = make_fake_snacks({ make_fake_term({ buf = fake_term_buf }) })
+
+      terminal.state.config.auto_enable_ide = true
+      terminal.toggle(nil, {
+        snacks = fake_snacks,
+        defer_fn = defer_fn,
+        chansend = function(_, data) table.insert(sent, data) end,
+      })
+
+      tick() -- sends it
+      tick() -- nothing left queued -- the poll loop stops scheduling once sent
+
+      assert.are.equal(1, #sent)
+    end)
+  end)
 end)

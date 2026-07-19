@@ -193,44 +193,4 @@ describe("codex.init", function()
 
     socket.close(fake_router)
   end)
-
-  it("records the last file it actually reported in an ide-context response", function()
-    local sock_path = tmp_sock_path()
-    codex.setup({ socket_paths = { sock_path } })
-    codex.start()
-
-    -- Before any ide-context request has been answered, no file is recorded.
-    local status_before = codex.status()
-    assert.is_nil(status_before[1].last_shared_file)
-
-    -- Use vim.fn.resolve so this matches macOS's /tmp -> /private/tmp
-    -- symlink the same way the plugin's own nvim_buf_get_name does.
-    local expected_path = vim.fn.resolve("/tmp") .. "/codex-last-shared-test.lua"
-    local bufnr = vim.api.nvim_create_buf(false, true)
-    vim.api.nvim_buf_set_name(bufnr, expected_path)
-    vim.api.nvim_set_current_buf(bufnr)
-
-    local socket = require("codex.socket")
-    local received = nil
-    local ext = socket.connect(sock_path, function(message)
-      received = message
-    end)
-    vim.wait(500, function() return true end, 50)
-
-    socket.send(ext, nil, {
-      type = "request",
-      requestId = "last-shared-1",
-      method = "ide-context",
-      params = { workspaceRoot = vim.loop.cwd() },
-    })
-    vim.wait(1000, function() return received ~= nil end, 20)
-    assert.is_not_nil(received)
-    assert.are.equal("success", received.resultType)
-
-    local status_after = codex.status()
-    assert.are.equal(expected_path, status_after[1].last_shared_file)
-
-    socket.close(ext)
-    vim.api.nvim_buf_delete(bufnr, { force = true })
-  end)
 end)

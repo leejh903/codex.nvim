@@ -3,74 +3,42 @@ local statusline = require("codex.statusline")
 
 describe("codex.statusline", function()
   describe("component", function()
-    it("returns an empty string when there are no active sessions", function()
-      assert.are.equal("", statusline.component({}))
+    it("returns an empty string when there is no current file", function()
+      assert.are.equal("", statusline.component(nil))
     end)
 
-    it("summarizes a router session with connected clients", function()
-      local text = statusline.component({
-        { path = "/tmp/x.sock", role = "router", connected_clients = 2 },
-      })
-      assert.is_not_nil(text:match("router"))
-      assert.is_not_nil(text:match("2"))
+    it("returns just the basename of the current file", function()
+      local text = statusline.component("/home/me/project/lua/init.lua")
+      assert.are.equal("init.lua", text)
     end)
 
-    it("summarizes a client session", function()
-      local text = statusline.component({
-        { path = "/tmp/x.sock", role = "client", connected_clients = 0 },
-      })
-      assert.is_not_nil(text:match("client"))
-    end)
-
-    it("summarizes multiple sessions on one line", function()
-      local text = statusline.component({
-        { path = "/tmp/a.sock", role = "router", connected_clients = 1 },
-        { path = "/tmp/b.sock", role = "client", connected_clients = 0 },
-      })
-      assert.is_not_nil(text:match("router"))
-      assert.is_not_nil(text:match("client"))
-    end)
-
-    it("appends the last shared file's basename when present", function()
-      local text = statusline.component({
-        { path = "/tmp/x.sock", role = "router", connected_clients = 1, last_shared_file = "/home/me/project/lua/init.lua" },
-      })
-      assert.is_not_nil(text:match("init%.lua"))
-      assert.is_nil(text:match("/home/me"))
-    end)
-
-    it("omits the file segment entirely when no session has shared a file yet", function()
-      local text = statusline.component({
-        { path = "/tmp/x.sock", role = "router", connected_clients = 0 },
-      })
-      assert.are.equal("codex:router(0)", text)
-    end)
-
-    it("shows the file only once even when multiple sessions report the same one", function()
-      local text = statusline.component({
-        { path = "/tmp/a.sock", role = "router", connected_clients = 1, last_shared_file = "/x/main.lua" },
-        { path = "/tmp/b.sock", role = "router", connected_clients = 1, last_shared_file = "/x/main.lua" },
-      })
-      local _, count = text:gsub("main%.lua", "")
-      assert.are.equal(1, count)
+    it("strips the full directory, not just one level", function()
+      local text = statusline.component("/a/b/c/d/deep.lua")
+      assert.are.equal("deep.lua", text)
     end)
   end)
 
   describe("lualine_spec", function()
     it("produces a table whose first element is a callable returning component()'s output", function()
       local spec = statusline.lualine_spec(function()
-        return { { path = "/tmp/x.sock", role = "router", connected_clients = 1 } }
+        return "/tmp/main.lua"
       end)
       assert.are.equal("function", type(spec[1]))
-      local text = spec[1]()
-      assert.is_not_nil(text:match("router"))
+      assert.are.equal("main.lua", spec[1]())
     end)
 
-    it("has a cond function that is false when there are no sessions", function()
+    it("has a cond function that is false when there is no current file", function()
       local spec = statusline.lualine_spec(function()
-        return {}
+        return nil
       end)
       assert.is_false(spec.cond())
+    end)
+
+    it("has a cond function that is true when there is a current file", function()
+      local spec = statusline.lualine_spec(function()
+        return "/tmp/main.lua"
+      end)
+      assert.is_true(spec.cond())
     end)
   end)
 end)

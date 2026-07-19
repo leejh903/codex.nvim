@@ -85,15 +85,7 @@ local function start_session(path)
     if message.type == "client-discovery-request" then
       respond(client.handle_discovery_request(message, workspace_ctx()))
     elseif message.type == "request" and message.method == "ide-context" then
-      local response = client.handle_ide_context_request(message, uv.cwd())
-      -- Record which file we actually reported, for the statusline component.
-      -- activeFile is `vim.NIL` (userdata), not a table, when there was no
-      -- named current buffer -- only record a real fsPath.
-      local active_file = response.result and response.result.ideContext and response.result.ideContext.activeFile
-      if type(active_file) == "table" and active_file.fsPath then
-        session.last_shared_file = active_file.fsPath
-      end
-      respond(response)
+      respond(client.handle_ide_context_request(message, uv.cwd()))
     end
     -- Anything else (e.g. the router's "response" to our own initialize
     -- request) needs no reply and no other handling -- we never use the
@@ -225,7 +217,7 @@ function M.stop()
   end
 end
 
----@return table[] one entry per active session: { path, role, connected_clients, last_shared_file? }
+---@return table[] one entry per active session: { path, role, connected_clients }
 function M.status()
   local result = {}
   for path, session in pairs(M.state.sessions) do
@@ -235,12 +227,7 @@ function M.status()
         count = count + 1
       end
     end
-    table.insert(result, {
-      path = path,
-      role = session.role,
-      connected_clients = count,
-      last_shared_file = session.last_shared_file,
-    })
+    table.insert(result, { path = path, role = session.role, connected_clients = count })
   end
   return result
 end

@@ -1,48 +1,28 @@
----@brief lualine component summarizing this Neovim instance's role
----(router/client) and connected-client count for each active Codex IDE IPC
----socket session. Purely a formatter: callers pass status data in rather
----than this module reaching into codex.init itself, so it stays
----trivially testable.
+---@brief lualine component showing the current/last-viewed real file --
+---i.e. what codex.current_file tracks, mirroring the file Codex's own
+---/ide would report as activeFile. Purely a formatter: callers pass the
+---file path in rather than this module reaching into codex.current_file
+---itself, so it stays trivially testable.
 local M = {}
 
----@param status_entries table[] shape matches codex.init's M.status()
----@return string
-function M.component(status_entries)
-  if #status_entries == 0 then
+---@param current_file string|nil path from codex.current_file's M.get()
+---@return string basename of current_file, or "" if nil
+function M.component(current_file)
+  if not current_file then
     return ""
   end
-
-  local parts = {}
-  local last_shared_file = nil
-  for _, entry in ipairs(status_entries) do
-    if entry.role == "router" then
-      table.insert(parts, string.format("codex:router(%d)", entry.connected_clients))
-    else
-      table.insert(parts, "codex:client")
-    end
-    -- All sessions on one Neovim instance report the same live buffer state,
-    -- so any entry's last_shared_file is representative -- take the first one seen.
-    if not last_shared_file and entry.last_shared_file then
-      last_shared_file = entry.last_shared_file
-    end
-  end
-
-  if last_shared_file then
-    table.insert(parts, vim.fn.fnamemodify(last_shared_file, ":t"))
-  end
-
-  return table.concat(parts, " ")
+  return vim.fn.fnamemodify(current_file, ":t")
 end
 
----@param status_fn fun(): table[] typically codex's M.status
+---@param current_file_fn fun(): string|nil typically codex.current_file's M.get
 ---@return table lualine component spec: { function, cond = function }
-function M.lualine_spec(status_fn)
+function M.lualine_spec(current_file_fn)
   return {
     function()
-      return M.component(status_fn())
+      return M.component(current_file_fn())
     end,
     cond = function()
-      return #status_fn() > 0
+      return current_file_fn() ~= nil
     end,
   }
 end
